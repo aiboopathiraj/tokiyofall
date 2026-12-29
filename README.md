@@ -5,13 +5,37 @@ Lightweight, native Rust desktop computer-use agent inspired by OpenAI Skydive /
 ## Workspace Crates
 
 - `crates/tokiyofall-core`: TOML config (`config/default.toml`), geometric/UI types, sliding-window visual context manager, SQLite Tier-0 shortcut recipe cache (`rusqlite`), safety policy & JSONL audit logger.
-- `crates/tokiyofall-platform`: Cross-platform traits (`PlatformBackend`, `InputGuardHandle`) + macOS implementation (`CoreGraphics` capture + HiDPI scaling, `AXUIElement` tree extraction + `AXSecureTextField` detection, `CGEvent` smooth cursor/click/type/hotkey/scroll, `CGEventTap` physical takeover & double-`Esc` kill switch) + `MockPlatform`.
+- `crates/tokiyofall-platform`: Cross-platform traits (`PlatformBackend`, `InputGuardHandle`) + macOS implementation (`CoreGraphics` capture + HiDPI scaling, `AXUIElement` tree extraction + `AXSecureTextField` detection, `CGEvent` smooth cursor/click/type/hotkey/scroll, `CGEventTap` physical takeover & double-`Esc` kill switch) + Windows implementation (`SetProcessDPIAware`, GDI `BitBlt` screen capture, UIAutomation AX tree, `SendInput` cursor/keyboard/hotkeys, `GetAsyncKeyState` takeover/Esc kill switch) + `MockPlatform`.
 - `crates/tokiyofall-vision`: 64-bit hybrid `dHash` frame-diff & post-action visual settle monitor, privacy redaction masking, Set-of-Marks (`SoM`) bounding-box renderer, optional 1:1 ROI zoom crop, and WebP/JPEG/PNG encoding.
 - `crates/tokiyofall-overlay`: HUD status & highlight controller (`OverlayController`, `TerminalOverlay`).
 - `crates/tokiyofall-mcp`: Embedded JSON-RPC 2.0 MCP server (`stdio`) and in-process tool engine (`desktop_observe`, `desktop_run_steps`, `desktop_click`, `desktop_type`, `desktop_hotkey`, `desktop_scroll`, `desktop_wait`, `desktop_open_app`, `desktop_overlay`, `desktop_confirm`).
-- `crates/tokiyofall-providers`: Multi-session bidirectional ACP client (`agy acp`, `opencode acp`) with shared warm processes, per-conversation `session/new`, per-session model/effort switching, `mcpServers` injection, `session/request_permission` handling, and `session/cancel`; `agy usage --json` & `stream-json` driver; `opencode serve` HTTP client; stateful 3-tier `ProviderRouter` with per-model cooldown circuit breaker and quota-aware `agy` deprioritization; API-key/Ollama compatibility fallback (`gemini-api`, `groq`, `openrouter`, `opencode`, `anthropic`, local Ollama).
-- `crates/tokiyofall-cli`: `tokiyofall` binary (`doctor`, `observe`, `mcp-stdio`, `assistant-stdio`, `acp-smoke`, `run`, `daemon`).
-- `apps/macos`: Native macOS Siri-style menu bar & floating orb `.app` host (`TokiyoFallApp.swift` + `ui/index.html` + `build_app.sh`) talking JSON-lines over `assistant-stdio` (portable to Windows/Linux frontends later without rewriting core logic).
+- `crates/tokiyofall-providers`: Single-session persistent ACP client (`agy acp`, `opencode acp`) with shared warm process per provider, dynamic RAM-governed parallel background execution (`TaskGovernor`), API/Ollama failover, and Groq/OpenAI Whisper voice transcription.
+- `crates/tokiyofall-cli`: `tokiyofall` binary (`doctor`, `observe`, `mcp-stdio`, `assistant-stdio`, `desktop`, `acp-smoke`, `run`, `daemon`).
+- `apps/macos`: Native macOS Siri-style menu bar & floating orb `.app` host (`TokiyoFallApp.swift` + `ui/index.html` + `build_app.sh`).
+- `apps/windows`: Native Windows 10/11 system-tray, global hotkeys (`Alt+Space` / `Alt+Shift+Space`), and click-through HUD highlight/ripple overlay (`TokiyoFallWin.cs` + `build_app.ps1`) + cross-platform localhost Desktop HUD (`tokiyofall desktop`) sharing the responsive `apps/macos/ui/index.html` frontend with Edge/Chrome Web Speech + WebAudio `16 kHz` WAV -> Groq Whisper fallback.
+
+## Desktop Version (Windows 10/11 Gaming Laptop & Linux / macOS)
+
+### Windows 10 / 11 Native Tray + Overlay + Edge HUD
+
+Requires Rust (`rustup`), built-in Windows `.NET Framework 4.x` (`csc.exe`, already pre-installed on Windows 10/11 — zero Visual Studio or NuGet needed), and Microsoft Edge or Chrome:
+
+```powershell
+git clone https://github.com/aiboopathiraj/tokiyofall.git
+cd tokiyofall
+powershell -ExecutionPolicy Bypass -File apps\windows\build_app.ps1
+.\dist\TokiyoFall-Windows\TokiyoFall.exe
+```
+
+Or run directly in any OS without compiling the tray wrapper:
+
+```bash
+cargo run --release -- desktop
+```
+
+- **Global Hotkeys (Windows Tray Host):** `Alt + Space` opens/focuses the floating TokiyoFall HUD window; `Alt + Shift + Space` stops active tasks.
+- **Voice Input on Windows / Desktop:** Grant microphone permission in the Edge/Chrome HUD (`Always-On`, `Jarvis`, or `Manual` push-to-talk). Set `GROQ_API_KEY` or `OPENAI_API_KEY` in `.env` to upgrade Web Speech partials with `groq-whisper-v3-turbo` on the `16 kHz` captured utterance.
+- **High-RAM Parallelism:** `RamSnapshot` scales concurrent background task slots dynamically with available physical memory (e.g., 16–64 GB gaming laptops admit multiple parallel non-GUI tasks while sharing the single warm ACP session).
 
 ## macOS Siri-Style App (`TokiyoFall.app`)
 

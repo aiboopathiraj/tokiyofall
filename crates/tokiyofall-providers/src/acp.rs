@@ -7,7 +7,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 use tokio::sync::{mpsc, oneshot, Mutex};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,7 +196,7 @@ impl AcpClient {
         cwd: &str,
         events_tx: mpsc::UnboundedSender<AcpEvent>,
     ) -> Result<Self> {
-        let mut child = Command::new(program)
+        let mut child = crate::provider_command(program)
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())

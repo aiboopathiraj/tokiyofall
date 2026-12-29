@@ -53,16 +53,24 @@ pub fn augment_path_env() {
             extra.push(home.join(rel));
         }
     }
-    extra.push(PathBuf::from("/opt/homebrew/bin"));
-    extra.push(PathBuf::from("/usr/local/bin"));
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            extra.push(PathBuf::from(&appdata).join("npm"));
+        }
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            extra.push(PathBuf::from(&local).join("Programs").join("OpenCode"));
+            extra.push(PathBuf::from(&local).join("Programs").join("agy"));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        extra.push(PathBuf::from("/opt/homebrew/bin"));
+        extra.push(PathBuf::from("/usr/local/bin"));
+    }
 
     let current = std::env::var_os("PATH").unwrap_or_default();
-    let parts: Vec<PathBuf> = current
-        .to_string_lossy()
-        .split(':')
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect();
+    let parts: Vec<PathBuf> = std::env::split_paths(&current).collect();
 
     let mut prefix: Vec<PathBuf> = Vec::new();
     for dir in extra {
@@ -493,11 +501,16 @@ pub fn parse_whisper_json(raw: &str) -> Result<String> {
                 | "thank you for watching"
                 | "and we'll see you next time"
                 | "and well see you next time"
+                | "and now i'll see you next time"
+                | "and now ill see you next time"
                 | "we'll see you next time"
                 | "see you next time"
                 | "thanks for tuning in"
                 | "like and subscribe"
                 | "subscribe"
+                | "subscribe now"
+                | "all right"
+                | "alright"
                 | "you"
                 | "bye"
                 | "blank audio"
@@ -505,17 +518,33 @@ pub fn parse_whisper_json(raw: &str) -> Result<String> {
         )
         || norm.starts_with("subtitles by")
         || norm.starts_with("and we'll see you")
+        || norm.starts_with("and now i'll see you")
+        || is_repeated_noise_token(&norm)
     {
         return Ok(String::new());
     }
     Ok(text)
 }
 
+fn is_repeated_noise_token(norm: &str) -> bool {
+    let words: Vec<&str> = norm
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 2 {
+        return false;
+    }
+    let first = words[0];
+    let all_same = words.iter().all(|w| *w == first);
+    all_same && matches!(first, "click" | "ruh" | "uh" | "um" | "hmm" | "tap")
+}
+
 /// Transcribes a 16kHz mono WAV file using ultra-fast Groq Whisper (`whisper-large-v3-turbo`),
 /// OpenAI Whisper, or a local `whisper-cli` binary if available.
 pub async fn transcribe_wav_file(wav_path: &Path, hint_prompt: &str) -> Result<(String, String)> {
     let prompt = if hint_prompt.trim().is_empty() {
-        "TokiyoFall, OpenCode, Safari, Chrome, YouTube, Gmail, GitHub, Spotify, VS Code, Terminal, click, scroll, open"
+        "TokiyoFall, OpenCode, Safari, Chrome, Gmail, GitHub, Spotify, VS Code, Terminal, Finder"
     } else {
         hint_prompt.trim()
     };
@@ -634,6 +663,18 @@ mod tests {
         assert_eq!(parse_whisper_json(r#"{"text":"Thank you."}"#).unwrap(), "");
         assert_eq!(
             parse_whisper_json(r#"{"text":"And we'll see you next time."}"#).unwrap(),
+            ""
+        );
+        assert_eq!(
+            parse_whisper_json(r#"{"text":"And now I'll see you next time."}"#).unwrap(),
+            ""
+        );
+        assert_eq!(
+            parse_whisper_json(r#"{"text":"click, click, click, click, click."}"#).unwrap(),
+            ""
+        );
+        assert_eq!(
+            parse_whisper_json(r#"{"text":"Ruh, Ruh, Ruh"}"#).unwrap(),
             ""
         );
         assert_eq!(

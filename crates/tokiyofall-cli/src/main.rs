@@ -1,4 +1,5 @@
 mod assistant;
+mod desktop;
 mod tier0;
 
 use std::io::{self, Write};
@@ -65,6 +66,22 @@ fn build_cli() -> ClapCommand {
                 .about("Run structured JSON-lines assistant bridge for native Mac / GUI frontends"),
         )
         .subcommand(
+            ClapCommand::new("desktop")
+                .about("Launch cross-platform localhost Desktop UI + SSE bridge (Windows / macOS / Linux)")
+                .arg(
+                    Arg::new("port")
+                        .long("port")
+                        .default_value("0")
+                        .help("Localhost TCP port (0 = ephemeral free port)"),
+                )
+                .arg(
+                    Arg::new("no-browser")
+                        .long("no-browser")
+                        .action(ArgAction::SetTrue)
+                        .help("Do not auto-open browser/app window (useful for external Tray/Edge host)"),
+                ),
+        )
+        .subcommand(
             ClapCommand::new("acp-smoke")
                 .about("Test ACP initialize + session/new handshake against `agy` or `opencode`")
                 .arg(
@@ -127,6 +144,28 @@ impl ConfirmCallback for MacDialogConfirm {
                 return out.status.success() && stdout.contains("Allow");
             }
         }
+        #[cfg(target_os = "windows")]
+        {
+            #[link(name = "user32")]
+            extern "system" {
+                fn MessageBoxW(
+                    hwnd: isize,
+                    text: *const u16,
+                    caption: *const u16,
+                    utype: u32,
+                ) -> i32;
+            }
+            let text_owned = format!("TokiyoFall Safety Gate:\n{}", reason);
+            let text_w: Vec<u16> = text_owned.encode_utf16().chain(std::iter::once(0)).collect();
+            let cap_w: Vec<u16> = "TokiyoFall".encode_utf16().chain(std::iter::once(0)).collect();
+            // MB_YESNO (0x4) | MB_ICONQUESTION (0x20) | MB_DEFBUTTON2 (0x100) | MB_TOPMOST (0x40000); IDYES = 6
+            let res = tokio::task::spawn_blocking(move || unsafe {
+                MessageBoxW(0, text_w.as_ptr(), cap_w.as_ptr(), 0x0004_0124)
+            })
+            .await
+            .unwrap_or(0);
+            return res == 6;
+        }
         false
     }
 }
@@ -168,6 +207,14 @@ async fn main() -> Result<()> {
         }
         Some(("mcp-stdio", _)) => cmd_mcp_stdio(cfg, platform).await,
         Some(("assistant-stdio", _)) => run_assistant_stdio(cfg, platform).await,
+        Some(("desktop", sub)) => {
+            let port = sub
+                .get_one::<String>("port")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(0);
+            let no_browser = sub.get_flag("no-browser");
+            desktop::run_desktop_server(cfg, platform, port, no_browser).await
+        }
         Some(("acp-smoke", sub)) => {
             let p = ProviderChoice::from_str(
                 sub.get_one::<String>("provider").map(String::as_str).unwrap_or("agy"),
@@ -228,6 +275,12 @@ async fn cmd_doctor(cfg: &TokiyoConfig, platform: &dyn PlatformBackend) -> Resul
             disp.logical_width, disp.logical_height, disp.backing_scale
         );
     }
+
+    let ram = tokiyofall_core::RamSnapshot::sample();
+    println!(
+        "Memory         -> {} MB free / {} MB total (Reserve {} MB | Max Parallel Tasks: {} | Max ACP Workers: {})",
+        ram.available_mb, ram.total_mb, ram.reserve_mb, ram.max_concurrent_tasks, ram.max_acp_workers
+    );
 
     let agy = probe_agy(&cfg.providers.agy.binary).await;
     println!(
@@ -498,5 +551,13 @@ mod tests {
 
         let m3 = build_cli().try_get_matches_from(["tokiyofall", "assistant-stdio"]).unwrap();
         assert_eq!(m3.subcommand_name(), Some("assistant-stdio"));
+
+        let m4 = build_cli()
+            .try_get_matches_from(["tokiyofall", "desktop", "--port", "43120", "--no-browser"])
+            .unwrap();
+        assert_eq!(m4.subcommand_name(), Some("desktop"));
+        let d_sub = m4.subcommand_matches("desktop").unwrap();
+        assert_eq!(d_sub.get_one::<String>("port").map(String::as_str), Some("43120"));
+        assert!(d_sub.get_flag("no-browser"));
     }
 }

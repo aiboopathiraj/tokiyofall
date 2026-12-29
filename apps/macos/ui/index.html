@@ -203,13 +203,71 @@
   .icon-btn:hover { background: rgba(255,255,255,0.18); transform: scale(1.05); }
   .icon-btn.active { background: linear-gradient(135deg, var(--cyan), var(--pink)); color: #0b0e14; }
   .icon-btn.stop { background: rgba(255, 107, 107, 0.25); color: #ff9f9f; }
+  button:focus-visible, select:focus-visible, input:focus-visible {
+    outline: 2px solid var(--cyan);
+    outline-offset: 2px;
+  }
+  .task-strip {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin-top: 6px;
+    max-height: 58px;
+    overflow-y: auto;
+  }
+  .task-strip[hidden] { display: none; }
+  .task-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    padding: 2px 4px 2px 8px;
+    border-radius: 999px;
+    background: rgba(62, 230, 255, 0.12);
+    border: 1px solid rgba(62, 230, 255, 0.28);
+    font-size: 10.5px;
+    color: #c8f7ff;
+  }
+  .task-chip.queued {
+    background: rgba(255, 184, 77, 0.13);
+    border-color: rgba(255, 184, 77, 0.35);
+    color: #ffe2ad;
+  }
+  .task-chip-label {
+    max-width: 150px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .task-cancel-btn {
+    min-inline-size: 24px;
+    min-block-size: 24px;
+    border-radius: 999px;
+    border: none;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--muted);
+    font-size: 11px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .task-cancel-btn:hover { background: rgba(255, 107, 107, 0.35); color: #fff; }
+  .task-card { margin-bottom: 10px; }
+  .task-meta {
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
   .footer-hint {
     margin-top: 6px;
     display: flex;
     justify-content: space-between;
+    gap: 6px;
     font-size: 10.5px;
-    color: rgba(255,255,255,0.40);
+    color: rgba(255,255,255,0.46);
   }
+  .footer-hint span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   select.provider-select {
     background: rgba(255,255,255,0.08);
     color: var(--muted);
@@ -224,64 +282,133 @@
 </head>
 <body>
 <div class="shell">
-  <div class="controls-bar">
-    <select id="providerSel" class="provider-select" title="Model provider">
+  <div class="controls-bar" role="toolbar" aria-label="Assistant controls">
+    <select id="providerSel" class="provider-select" title="Model provider" aria-label="Model provider">
       <option value="auto">Auto (Free)</option>
       <option value="agy">agy (Gemini)</option>
       <option value="opencode">OpenCode</option>
     </select>
     <div class="badges">
-      <button id="voiceReplyBtn" class="pill" title="Toggle spoken Jarvis replies">
+      <button id="voiceReplyBtn" type="button" class="pill" aria-pressed="true" title="Toggle spoken Jarvis replies">
         <span id="voiceDot" class="dot ok"></span>
         <span id="voiceLabel">Speak On</span>
       </button>
-      <button id="newChatBtn" class="pill" title="Start a fresh conversation (keeps the warm process, clears context)">＋ New Chat</button>
-      <div id="permPill" class="pill" title="Click to refresh status">
+      <button id="newChatBtn" type="button" class="pill" title="Clear conversation context">Reset</button>
+      <button id="permPill" type="button" class="pill" title="Click to refresh status">
         <span id="permDot" class="dot warn"></span>
         <span id="provText">Checking…</span>
-      </div>
+      </button>
     </div>
   </div>
 
-  <div class="mode-row">
-    <button class="mode-chip" data-mode="wake" title="Listens continuously for Hey Tokyo / Jarvis">Jarvis</button>
-    <button class="mode-chip active" data-mode="always" title="Dictation-first: captures all spoken speech">Always-On</button>
-    <button class="mode-chip" data-mode="manual" title="Press ⌥⇧Space to talk">Manual</button>
-    <button id="sendModeBtn" class="send-chip autosend" title="Auto: Smart sends when your thought is complete; toggle to manual 'Here you go' draft mode">Send: Auto · Smart</button>
+  <div class="mode-row" role="group" aria-label="Voice and send modes">
+    <button type="button" class="mode-chip" data-mode="wake" aria-pressed="false" title="Listens continuously for Hey Tokyo / Jarvis">Jarvis</button>
+    <button type="button" class="mode-chip active" data-mode="always" aria-pressed="true" title="Dictation-first: captures all spoken speech">Always-On</button>
+    <button type="button" class="mode-chip" data-mode="manual" aria-pressed="false" title="Press ⌥⇧Space to talk">Manual</button>
+    <button id="sendModeBtn" type="button" class="send-chip autosend" aria-pressed="true" title="Auto: Smart sends when your thought is complete; toggle to manual 'Here you go' draft mode">Send: Auto · Smart</button>
   </div>
 
   <div class="orb-stage">
-    <canvas id="orb" width="208" height="208" title="Tap to talk / Tap while speaking to send immediately"></canvas>
-    <div id="caption" class="status-caption">Ready</div>
+    <canvas id="orb" width="208" height="208" role="button" tabindex="0" aria-label="Microphone orb, tap to toggle listening or send speech"></canvas>
+    <div id="caption" class="status-caption" role="status" aria-live="polite">Ready</div>
   </div>
 
-  <div id="feed" class="feed"></div>
+  <div id="taskStrip" class="task-strip" hidden aria-label="Active background tasks"></div>
 
-  <div id="confirmCard" class="confirm-card">
-    <div class="confirm-title">Confirmation Required</div>
+  <div id="feed" class="feed" role="log" aria-label="Conversation and task log"></div>
+
+  <div id="confirmCard" class="confirm-card" role="dialog" aria-labelledby="confirmTitle">
+    <div id="confirmTitle" class="confirm-title">Confirmation Required</div>
     <div id="confirmReason" class="confirm-text"></div>
     <div class="confirm-actions">
-      <button id="denyBtn" class="btn btn-deny">Deny</button>
-      <button id="allowBtn" class="btn btn-allow">Allow</button>
+      <button id="denyBtn" type="button" class="btn btn-deny">Deny</button>
+      <button id="allowBtn" type="button" class="btn btn-allow">Allow</button>
     </div>
   </div>
 
   <div class="composer">
-    <input id="promptInput" type="text" placeholder="Speak naturally — smart send when your thought is complete…" autofocus />
-    <button id="stopBtn" class="icon-btn stop" title="Stop / Cancel (Esc Esc)" style="display:none;">■</button>
-    <button id="sendBtn" class="icon-btn" title="Send now (Enter)">↑</button>
+    <input id="promptInput" type="text" aria-label="Command or message input" placeholder="Speak naturally or type multiple tasks concurrently…" autofocus />
+    <button id="stopBtn" type="button" class="icon-btn stop" aria-label="Stop all background tasks" title="Stop all running tasks (Esc Esc)" style="display:none;">■</button>
+    <button id="sendBtn" type="button" class="icon-btn" aria-label="Send command" title="Send now (Enter) — previous tasks keep running in background">↑</button>
   </div>
 
   <div class="footer-hint">
-    <span>Say "Stop" or move mouse to interrupt</span>
+    <span id="ramHint">RAM: checking slots…</span>
     <span id="quotaHint">agy: —</span>
   </div>
 </div>
 
 <script>
+  const isMacNativeBridge = !!window.webkit?.messageHandlers?.tokiyofall;
+  const isDesktopMode = !isMacNativeBridge && window.location.protocol.startsWith("http");
+  let desktopSessionId = "desktop-" + Math.random().toString(36).slice(2, 10);
+  let lastDesktopEscapeAt = 0;
+
+  function postDesktopAction(cmd) {
+    return fetch("/api/action", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cmd),
+      keepalive: true
+    }).catch(() => {});
+  }
+
   const post = (payload) => {
-    if (window.webkit?.messageHandlers?.tokiyofall) {
+    if (isMacNativeBridge) {
       window.webkit.messageHandlers.tokiyofall.postMessage(payload);
+      return;
+    }
+    if (!isDesktopMode || !payload) return;
+    switch (payload.action) {
+      case "refreshStatus":
+        postDesktopAction({ type: "doctor" });
+        break;
+      case "prompt":
+        postDesktopAction({
+          type: "prompt",
+          task_id: payload.task_id || null,
+          text: payload.text || "",
+          provider: payload.provider || "auto",
+          auto_approve: false,
+          session_id: desktopSessionId
+        });
+        break;
+      case "cancel":
+        postDesktopAction({ type: "cancel", task_id: payload.task_id || null });
+        break;
+      case "confirmReply":
+        postDesktopAction({ type: "confirm_reply", id: payload.id, approved: !!payload.approved });
+        break;
+      case "newChat": {
+        const prev = desktopSessionId;
+        desktopSessionId = "desktop-" + Math.random().toString(36).slice(2, 10);
+        postDesktopAction({ type: "end_session", session_id: prev });
+        break;
+      }
+      case "escape": {
+        const now = Date.now();
+        if (now - lastDesktopEscapeAt < 650) {
+          postDesktopAction({ type: "cancel", task_id: null });
+          lastDesktopEscapeAt = 0;
+        } else {
+          lastDesktopEscapeAt = now;
+        }
+        break;
+      }
+      case "setVoiceMode":
+        desktopVoice?.setMode(payload.mode);
+        break;
+      case "setAutoSend":
+        desktopVoice?.setAutoSend(!!payload.enabled);
+        break;
+      case "setVoiceReply":
+        desktopVoice?.setVoiceReply(!!payload.enabled);
+        break;
+      case "toggleMic":
+        desktopVoice?.toggleMic();
+        break;
+      default:
+        break;
     }
   };
 
@@ -291,9 +418,13 @@
   let voiceReply = true;
   let micLevel = 0;
   let pendingConfirmId = null;
-  let currentBotDiv = null;
   let lastStatus = null;
   let lastStatusRequestAt = 0;
+  let localTaskSeq = 0;
+
+  // Per-task concurrent execution state (rendered in one unified feed)
+  const taskMap = new Map();
+  let lastFallbackBotDiv = null;
 
   function requestStatus(force) {
     const now = Date.now();
@@ -303,6 +434,7 @@
   }
 
   const feed = document.getElementById("feed");
+  const taskStrip = document.getElementById("taskStrip");
   const promptInput = document.getElementById("promptInput");
   const caption = document.getElementById("caption");
   const stopBtn = document.getElementById("stopBtn");
@@ -314,6 +446,7 @@
   const permDot = document.getElementById("permDot");
   const provText = document.getElementById("provText");
   const quotaHint = document.getElementById("quotaHint");
+  const ramHint = document.getElementById("ramHint");
   const voiceReplyBtn = document.getElementById("voiceReplyBtn");
   const voiceDot = document.getElementById("voiceDot");
   const voiceLabel = document.getElementById("voiceLabel");
@@ -321,18 +454,100 @@
   const confirmReason = document.getElementById("confirmReason");
   const modeChips = Array.from(document.querySelectorAll(".mode-chip[data-mode]"));
 
+  function activeTaskCount() {
+    let n = 0;
+    for (const t of taskMap.values()) {
+      if (t.active) n++;
+    }
+    return n;
+  }
+
+  function renderTaskStrip() {
+    taskStrip.innerHTML = "";
+    const active = Array.from(taskMap.values()).filter((t) => t.active);
+    taskStrip.hidden = active.length === 0;
+    active.forEach((t) => {
+      const chip = document.createElement("div");
+      chip.className = "task-chip" + (t.state === "queued" ? " queued" : "");
+      const lbl = document.createElement("span");
+      lbl.className = "task-chip-label";
+      lbl.textContent = (t.state === "queued" ? "⏳ " : "⚡ ") + t.promptText;
+      lbl.title = `${t.promptText} (${t.statusText})`;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "task-cancel-btn";
+      btn.textContent = "✕";
+      btn.setAttribute("aria-label", `Cancel task ${t.promptText}`);
+      btn.title = "Cancel this background task";
+      btn.onclick = () => {
+        t.statusEl.textContent = "Cancelling…";
+        post({ action: "cancel", task_id: t.id });
+      };
+      chip.appendChild(lbl);
+      chip.appendChild(btn);
+      taskStrip.appendChild(chip);
+    });
+    const n = active.length;
+    stopBtn.style.display = n > 0 ? "flex" : "none";
+    stopBtn.title = n > 1 ? `Stop all ${n} running tasks` : "Stop running task";
+    sendBtn.style.display = "flex";
+  }
+
+  function ensureTaskRecord(taskId, promptText) {
+    if (!taskId) return null;
+    let rec = taskMap.get(taskId);
+    if (rec) return rec;
+    const card = document.createElement("div");
+    card.className = "task-card";
+    const userDiv = document.createElement("div");
+    userDiv.className = "msg-user";
+    userDiv.textContent = "You: " + (promptText || taskId);
+    const metaDiv = document.createElement("div");
+    metaDiv.className = "task-meta";
+    metaDiv.textContent = "Starting…";
+    const toolsDiv = document.createElement("div");
+    const botDiv = document.createElement("div");
+    botDiv.className = "msg-bot";
+    card.appendChild(userDiv);
+    card.appendChild(metaDiv);
+    card.appendChild(toolsDiv);
+    card.appendChild(botDiv);
+    feed.appendChild(card);
+    feed.scrollTop = feed.scrollHeight;
+    rec = {
+      id: taskId,
+      promptText: promptText || taskId,
+      state: "thinking",
+      statusText: "Starting…",
+      active: true,
+      cardEl: card,
+      statusEl: metaDiv,
+      toolsEl: toolsDiv,
+      bodyEl: botDiv,
+    };
+    taskMap.set(taskId, rec);
+    renderTaskStrip();
+    return rec;
+  }
+
   modeChips.forEach((chip) => {
     chip.onclick = () => {
       voiceMode = chip.dataset.mode;
-      modeChips.forEach((c) => c.classList.toggle("active", c === chip));
+      modeChips.forEach((c) => {
+        const on = c === chip;
+        c.classList.toggle("active", on);
+        c.setAttribute("aria-pressed", on ? "true" : "false");
+      });
       post({ action: "setVoiceMode", mode: voiceMode });
     };
   });
 
   newChatBtn.onclick = () => {
     post({ action: "newChat" });
+    taskMap.clear();
+    renderTaskStrip();
     feed.innerHTML = "";
-    currentBotDiv = null;
+    lastFallbackBotDiv = null;
     promptInput.value = "";
     setUiState("idle", "New conversation · Ready");
     promptInput.focus();
@@ -341,9 +556,10 @@
   sendModeBtn.onclick = () => {
     autoSendVoice = !autoSendVoice;
     sendModeBtn.classList.toggle("autosend", autoSendVoice);
+    sendModeBtn.setAttribute("aria-pressed", autoSendVoice ? "true" : "false");
     sendModeBtn.textContent = autoSendVoice ? "Send: Auto · Smart" : 'Send: "Here you go"';
     promptInput.placeholder = autoSendVoice
-      ? "Speak naturally — smart send when your thought is complete…"
+      ? "Speak naturally or type multiple tasks concurrently…"
       : 'Speak, then say "here you go" or press ↵ / ↑…';
     post({ action: "setAutoSend", enabled: autoSendVoice });
   };
@@ -367,11 +583,12 @@
     const text = (overrideText ?? promptInput.value).trim();
     if (!text) return;
     promptInput.value = "";
-    currentBotDiv = null;
-    appendMsg("msg-user", "You: " + text);
-    setUiState("thinking", "Executing…");
+    const taskId = "ui-" + (++localTaskSeq);
+    ensureTaskRecord(taskId, text);
+    setUiState("thinking", activeTaskCount() > 1 ? `${activeTaskCount()} background tasks running` : "Executing…");
     post({
       action: "prompt",
+      task_id: taskId,
       text,
       provider: providerSel.value,
       voiceReply
@@ -379,11 +596,16 @@
   }
 
   function setUiState(state, cap) {
-    appState = state;
-    if (cap) caption.textContent = cap;
-    const busy = state === "thinking" || state === "acting";
-    stopBtn.style.display = busy ? "flex" : "none";
-    sendBtn.style.display = busy ? "none" : "flex";
+    const cnt = activeTaskCount();
+    if (state === "idle" && cnt > 0) {
+      appState = "thinking";
+      caption.textContent = `${cnt} background ${cnt === 1 ? "task" : "tasks"} running`;
+    } else {
+      appState = state;
+      if (cap) caption.textContent = cap;
+    }
+    stopBtn.style.display = cnt > 0 ? "flex" : "none";
+    sendBtn.style.display = "flex";
   }
 
   sendBtn.onclick = () => submitPrompt();
@@ -396,7 +618,22 @@
     }
   });
 
-  document.getElementById("orb").onclick = () => post({ action: "toggleMic" });
+  const orbEl = document.getElementById("orb");
+  orbEl.onclick = () => post({ action: "toggleMic" });
+  orbEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      post({ action: "toggleMic" });
+    } else if (e.key === " ") {
+      e.preventDefault();
+    }
+  });
+  orbEl.addEventListener("keyup", (e) => {
+    if (e.key === " ") {
+      e.preventDefault();
+      post({ action: "toggleMic" });
+    }
+  });
   stopBtn.onclick = () => post({ action: "cancel" });
   permPill.onclick = () => {
     const missingScreen = lastStatus ? !lastStatus.screen_recording : false;
@@ -416,6 +653,7 @@
   voiceReplyBtn.onclick = () => {
     voiceReply = !voiceReply;
     voiceDot.className = voiceReply ? "dot ok" : "dot";
+    voiceReplyBtn.setAttribute("aria-pressed", voiceReply ? "true" : "false");
     voiceLabel.textContent = voiceReply ? "Speak On" : "Speak Off";
     post({ action: "setVoiceReply", enabled: voiceReply });
   };
@@ -435,14 +673,28 @@
     }
   };
 
+  function updateRamFooter(ram) {
+    if (!ram) return;
+    const availGb = (ram.available_mb / 1024).toFixed(1);
+    const maxT = ram.max_concurrent_tasks || 1;
+    const act = typeof ram.active_tasks === "number" ? ram.active_tasks : activeTaskCount();
+    const q = typeof ram.queued_tasks === "number" && ram.queued_tasks > 0 ? ` · ${ram.queued_tasks} queued` : "";
+    ramHint.textContent = `RAM: ${availGb} GB free · Slots: ${act}/${maxT}${q}`;
+  }
+
   window.onTokiyoEvent = (ev) => {
     switch (ev.type) {
       case "mic_level": {
         micLevel = ev.level || 0;
         break;
       }
+      case "ram_status": {
+        updateRamFooter(ev);
+        break;
+      }
       case "status": {
         lastStatus = ev;
+        if (ev.ram) updateRamFooter(ev.ram);
         const permsOk = ev.screen_recording && ev.accessibility;
         permDot.className = permsOk ? "dot ok" : "dot warn";
         const missing = [];
@@ -486,12 +738,26 @@
       }
       case "voice_mode": {
         voiceMode = ev.mode || "always";
-        modeChips.forEach((c) => c.classList.toggle("active", c.dataset.mode === voiceMode));
+        modeChips.forEach((c) => {
+          const on = c.dataset.mode === voiceMode;
+          c.classList.toggle("active", on);
+          c.setAttribute("aria-pressed", on ? "true" : "false");
+        });
         break;
       }
       case "state": {
         const label = ev.provider ? `${ev.provider} · ${ev.caption}` : ev.caption;
-        setUiState(ev.state || "idle", label);
+        const rec = ev.task_id ? taskMap.get(ev.task_id) : null;
+        if (rec) {
+          rec.state = ev.state || "thinking";
+          rec.statusText = label || ev.state;
+          rec.statusEl.textContent = label || "";
+          if (ev.state === "idle" || ev.state === "paused") {
+            rec.active = false;
+          }
+          renderTaskStrip();
+        }
+        setUiState(ev.state || "idle", activeTaskCount() > 1 ? `${activeTaskCount()} tasks running · ${label}` : label);
         break;
       }
       case "transcript_partial": {
@@ -507,9 +773,13 @@
       }
       case "voice_command": {
         promptInput.value = "";
-        currentBotDiv = null;
-        appendMsg("msg-user", "You: " + (ev.text || ""));
-        setUiState("thinking", "Running…");
+        if (ev.task_id) {
+          ensureTaskRecord(ev.task_id, ev.text || "");
+        } else {
+          lastFallbackBotDiv = null;
+          appendMsg("msg-user", "You: " + (ev.text || ""));
+        }
+        setUiState("thinking", activeTaskCount() > 1 ? `${activeTaskCount()} background tasks running` : "Running…");
         break;
       }
       case "transcript_final": {
@@ -519,13 +789,28 @@
         break;
       }
       case "delta": {
-        if (!currentBotDiv) currentBotDiv = appendMsg("msg-bot", "");
-        currentBotDiv.textContent += ev.text;
+        const rec = ev.task_id ? ensureTaskRecord(ev.task_id, ev.task_id) : null;
+        if (rec) {
+          rec.bodyEl.textContent += ev.text;
+        } else {
+          if (!lastFallbackBotDiv) lastFallbackBotDiv = appendMsg("msg-bot", "");
+          lastFallbackBotDiv.textContent += ev.text;
+        }
         feed.scrollTop = feed.scrollHeight;
         break;
       }
       case "tool": {
-        appendMsg("msg-tool", `⚙ ${ev.title} (${ev.status})`);
+        const rec = ev.task_id ? taskMap.get(ev.task_id) : null;
+        const toolTxt = `⚙ ${ev.title} (${ev.status})`;
+        if (rec) {
+          const t = document.createElement("div");
+          t.className = "msg-tool";
+          t.textContent = toolTxt;
+          rec.toolsEl.appendChild(t);
+          feed.scrollTop = feed.scrollHeight;
+        } else {
+          appendMsg("msg-tool", toolTxt);
+        }
         break;
       }
       case "confirm_request": {
@@ -533,18 +818,33 @@
         confirmReason.textContent = ev.reason;
         confirmCard.classList.add("visible");
         setUiState("paused", "Waiting for approval…");
+        document.getElementById("denyBtn")?.focus();
         break;
       }
       case "done": {
-        if (!currentBotDiv && ev.summary) appendMsg("msg-bot", ev.summary);
-        currentBotDiv = null;
-        setUiState("idle", ev.provider === "native" ? "Instant · Ready" : `Done (${ev.provider || "ok"})`);
+        const rec = ev.task_id ? taskMap.get(ev.task_id) : null;
+        if (rec) {
+          rec.active = false;
+          rec.state = "done";
+          const tag = ev.provider === "native" ? "Instant" : (ev.provider || "ok");
+          rec.statusEl.textContent = `Done (${tag}${ev.model ? " · " + ev.model : ""})`;
+          if (!rec.bodyEl.textContent && ev.summary) {
+            rec.bodyEl.textContent = ev.summary;
+          }
+          renderTaskStrip();
+        } else {
+          if (!lastFallbackBotDiv && ev.summary) appendMsg("msg-bot", ev.summary);
+          lastFallbackBotDiv = null;
+        }
+        const rem = activeTaskCount();
+        setUiState(rem > 0 ? "thinking" : "idle", rem > 0 ? `${rem} background tasks running` : (ev.provider === "native" ? "Instant · Ready" : `Done (${ev.provider || "ok"})`));
         promptInput.focus();
         break;
       }
       case "voice_error": {
         const box = appendMsg("msg-err", ev.message);
         const btn = document.createElement("button");
+        btn.type = "button";
         btn.className = "perm-link";
         btn.textContent = "Open Privacy Settings";
         btn.onclick = () => post({ action: "openPrivacy", pane: ev.pane || "Privacy_Microphone" });
@@ -554,9 +854,22 @@
         break;
       }
       case "error": {
-        appendMsg("msg-err", "Error: " + ev.message);
-        currentBotDiv = null;
-        setUiState("idle", "Ready");
+        const rec = ev.task_id ? taskMap.get(ev.task_id) : null;
+        if (rec) {
+          rec.active = false;
+          rec.state = "error";
+          rec.statusEl.textContent = "Failed";
+          const errDiv = document.createElement("div");
+          errDiv.className = "msg-err";
+          errDiv.textContent = "Error: " + ev.message;
+          rec.cardEl.appendChild(errDiv);
+          renderTaskStrip();
+        } else {
+          appendMsg("msg-err", "Error: " + ev.message);
+          lastFallbackBotDiv = null;
+        }
+        const rem = activeTaskCount();
+        setUiState(rem > 0 ? "thinking" : "idle", rem > 0 ? `${rem} background tasks running` : "Ready");
         promptInput.focus();
         break;
       }
@@ -568,10 +881,355 @@
     }
   };
 
+  function createDesktopVoiceEngine() {
+    if (!isDesktopMode) return null;
+
+    let audioCtx = null;
+    let micStream = null;
+    let scriptNode = null;
+    let recognition = null;
+    let running = false;
+    let mode = voiceMode;
+    let autoSend = autoSendVoice;
+    let replySpeech = voiceReply;
+    let ttsSuppressUntil = 0;
+
+    let interimText = "";
+    let committedChunks = [];
+    let silenceTimer = null;
+    let vadActive = false;
+    let vadSamples = [];
+    let lastSpeechAt = 0;
+    let segmentStartAt = 0;
+
+    const CONNECTORS = new Set([
+      "and", "or", "to", "for", "with", "in", "on", "at", "from", "by", "of",
+      "the", "a", "an", "that", "then", "open", "click", "type", "search",
+      "find", "tell", "ask", "uh", "um", "wait", "like", "so", "because", "if"
+    ]);
+    const SEND_PHRASES = /\b(here you go|send it|go ahead now|execute now|over to you)\b[.!?]*$/i;
+    const WAKE_RE = /^(?:hey\s+)?(?:tokyo|tokiyo|jarvis|tokiyofall)[\s,]+/i;
+
+    function downsampleTo16k(floatBuf, inRate) {
+      if (inRate <= 16000) return floatBuf;
+      const ratio = inRate / 16000;
+      const outLen = Math.floor(floatBuf.length / ratio);
+      const out = new Float32Array(outLen);
+      for (let i = 0; i < outLen; i++) {
+        const start = Math.floor(i * ratio);
+        const end = Math.min(floatBuf.length, Math.floor((i + 1) * ratio));
+        let sum = 0;
+        let cnt = 0;
+        for (let j = start; j < end; j++) {
+          sum += floatBuf[j];
+          cnt++;
+        }
+        out[i] = cnt ? sum / cnt : 0;
+      }
+      return out;
+    }
+
+    function encodeWav16kMono(chunks) {
+      let total = 0;
+      chunks.forEach((c) => { total += c.length; });
+      const buf = new ArrayBuffer(44 + total * 2);
+      const view = new DataView(buf);
+      const writeStr = (off, s) => {
+        for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i));
+      };
+      writeStr(0, "RIFF");
+      view.setUint32(4, 36 + total * 2, true);
+      writeStr(8, "WAVE");
+      writeStr(12, "fmt ");
+      view.setUint32(16, 16, true);
+      view.setUint16(20, 1, true);
+      view.setUint16(22, 1, true);
+      view.setUint32(24, 16000, true);
+      view.setUint32(28, 32000, true);
+      view.setUint16(32, 2, true);
+      view.setUint16(34, 16, true);
+      writeStr(36, "data");
+      view.setUint32(40, total * 2, true);
+      let pos = 44;
+      for (const chunk of chunks) {
+        for (let i = 0; i < chunk.length; i++) {
+          const s = Math.max(-1, Math.min(1, chunk[i]));
+          view.setInt16(pos, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+          pos += 2;
+        }
+      }
+      return new Blob([buf], { type: "audio/wav" });
+    }
+
+    function endpointDelayMs(text) {
+      const words = text.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      if (!words.length) return 1800;
+      const last = words[words.length - 1].replace(/[^a-z']/g, "");
+      if (CONNECTORS.has(last) || words.length <= 1) return 1750;
+      return 850;
+    }
+
+    function cleanSpokenText(raw) {
+      let t = (raw || "").trim();
+      if (mode === "wake") {
+        if (!WAKE_RE.test(t) && !t.toLowerCase().includes("tokyo") && !t.toLowerCase().includes("jarvis")) {
+          return "";
+        }
+        t = t.replace(WAKE_RE, "").trim();
+      }
+      return t;
+    }
+
+    async function flushUtterance(forceDraftOnly) {
+      clearTimeout(silenceTimer);
+      silenceTimer = null;
+      const rawText = (committedChunks.join(" ") + " " + interimText).trim();
+      const hadTrigger = SEND_PHRASES.test(rawText);
+      const cleaned = cleanSpokenText(rawText.replace(SEND_PHRASES, "").trim());
+      const wavChunks = vadSamples.length ? vadSamples.splice(0, vadSamples.length) : [];
+      vadActive = false;
+      committedChunks = [];
+      interimText = "";
+
+      if (!cleaned && wavChunks.length < 3) {
+        setUiState(activeTaskCount() > 0 ? "thinking" : "idle", mode === "manual" ? "Ready" : "Listening…");
+        return;
+      }
+
+      if (wavChunks.length >= 3) {
+        try {
+          const blob = encodeWav16kMono(wavChunks);
+          const q = new URLSearchParams({
+            id: "web-" + Date.now(),
+            fallback: cleaned,
+            hint: "TokiyoFall, OpenCode, Edge, Chrome, Windows, Terminal"
+          });
+          const res = await fetch("/api/transcribe?" + q.toString(), {
+            method: "POST",
+            headers: { "Content-Type": "audio/wav" },
+            body: blob
+          });
+          if (res.ok) {
+            const data = await res.json();
+            const best = cleanSpokenText(data.text || cleaned) || cleaned;
+            dispatchFinalSpeech(best, hadTrigger, forceDraftOnly);
+            return;
+          }
+        } catch (_) {}
+      }
+      dispatchFinalSpeech(cleaned, hadTrigger, forceDraftOnly);
+    }
+
+    function dispatchFinalSpeech(text, hadTrigger, forceDraftOnly) {
+      if (!text) return;
+      if (!forceDraftOnly && (autoSend || hadTrigger)) {
+        submitPrompt(text);
+      } else {
+        promptInput.value = text;
+        promptInput.focus();
+        setUiState("listening", 'Draft ready — say "here you go" or press ↵');
+      }
+    }
+
+    function scheduleSilenceFlush(currentText) {
+      clearTimeout(silenceTimer);
+      const delay = endpointDelayMs(currentText);
+      silenceTimer = setTimeout(() => flushUtterance(false), delay);
+    }
+
+    function startWebSpeech() {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR || !running) return;
+      try {
+        recognition = new SR();
+        recognition.continuous = true;
+        recognition.interimResults = true;
+        recognition.lang = navigator.language || "en-US";
+        recognition.onresult = (event) => {
+          if (Date.now() < ttsSuppressUntil) return;
+          let interim = "";
+          for (let i = event.resultIndex; i < event.results.length; i++) {
+            const res = event.results[i];
+            const t = (res[0]?.transcript || "").trim();
+            if (!t) continue;
+            if (res.isFinal) {
+              committedChunks.push(t);
+            } else {
+              interim += (interim ? " " : "") + t;
+            }
+          }
+          interimText = interim;
+          const combined = (committedChunks.join(" ") + " " + interimText).trim();
+          if (combined) {
+            promptInput.value = combined.replace(SEND_PHRASES, "").trim();
+            setUiState("listening", `"${combined}"`);
+            if (SEND_PHRASES.test(combined)) {
+              flushUtterance(false);
+            } else {
+              scheduleSilenceFlush(combined);
+            }
+          }
+        };
+        recognition.onend = () => {
+          if (running && mode !== "manual") {
+            setTimeout(() => startWebSpeech(), 180);
+          }
+        };
+        recognition.onerror = (err) => {
+          if (err && (err.error === "not-allowed" || err.error === "service-not-allowed")) {
+            running = false;
+            recognition = null;
+            setUiState("idle", "Click orb to grant mic permission");
+          }
+        };
+        recognition.start();
+      } catch (_) {}
+    }
+
+    async function ensureMicPipeline() {
+      if (micStream || !navigator.mediaDevices?.getUserMedia) return;
+      try {
+        micStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+        const AC = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AC();
+        const src = audioCtx.createMediaStreamSource(micStream);
+        scriptNode = audioCtx.createScriptProcessor(2048, 1, 1);
+        scriptNode.onaudioprocess = (ev) => {
+          if (!running || Date.now() < ttsSuppressUntil) {
+            micLevel = Math.max(0, micLevel * 0.75);
+            return;
+          }
+          const input = ev.inputBuffer.getChannelData(0);
+          let sumSq = 0;
+          for (let i = 0; i < input.length; i++) sumSq += input[i] * input[i];
+          const rms = Math.sqrt(sumSq / input.length);
+          micLevel = Math.min(1, rms * 9);
+          const now = Date.now();
+          if (rms > 0.018) {
+            if (!vadActive) {
+              vadActive = true;
+              segmentStartAt = now;
+              if (appState !== "thinking" && appState !== "acting") {
+                setUiState("listening", "Listening…");
+              }
+            }
+            lastSpeechAt = now;
+            vadSamples.push(downsampleTo16k(input, audioCtx.sampleRate));
+            if (vadSamples.length > 480) vadSamples.shift();
+          } else if (vadActive) {
+            vadSamples.push(downsampleTo16k(input, audioCtx.sampleRate));
+            if (now - lastSpeechAt > 950 && !recognition) {
+              if (now - segmentStartAt > 350) flushUtterance(false);
+              else { vadActive = false; vadSamples = []; }
+            }
+          }
+        };
+        const muteGain = audioCtx.createGain();
+        muteGain.gain.value = 0;
+        src.connect(scriptNode);
+        scriptNode.connect(muteGain);
+        muteGain.connect(audioCtx.destination);
+      } catch (err) {
+        setUiState("idle", "Click orb to grant mic permission");
+      }
+    }
+
+    async function startListening() {
+      running = true;
+      await ensureMicPipeline();
+      if (audioCtx && audioCtx.state === "suspended") {
+        audioCtx.resume().catch(() => {});
+      }
+      if (!recognition) startWebSpeech();
+      setUiState("listening", mode === "wake" ? 'Listening for "Hey Tokyo"…' : "Listening…");
+    }
+
+    function stopListening() {
+      running = false;
+      clearTimeout(silenceTimer);
+      silenceTimer = null;
+      if (recognition) {
+        try { recognition.onend = null; recognition.stop(); } catch (_) {}
+        recognition = null;
+      }
+      micLevel = 0;
+      setUiState(activeTaskCount() > 0 ? "thinking" : "idle", "Ready");
+    }
+
+    return {
+      async startIfAuto() {
+        if (mode !== "manual") await startListening();
+      },
+      async toggleMic() {
+        if (running && (committedChunks.length || interimText || vadActive)) {
+          await flushUtterance(false);
+          if (mode === "manual") stopListening();
+          return;
+        }
+        if (running) stopListening();
+        else await startListening();
+      },
+      setMode(next) {
+        mode = next || "always";
+        if (mode === "manual") stopListening();
+        else startListening();
+      },
+      setAutoSend(on) {
+        autoSend = !!on;
+      },
+      setVoiceReply(on) {
+        replySpeech = !!on;
+        if (!replySpeech && window.speechSynthesis) {
+          try { window.speechSynthesis.cancel(); } catch (_) {}
+        }
+      },
+      speak(text) {
+        if (!replySpeech || window.TOKIYO_NATIVE_TTS || !window.speechSynthesis) return;
+        const clean = (text || "").replace(/\s+/g, " ").trim().slice(0, 260);
+        if (!clean) return;
+        try {
+          window.speechSynthesis.cancel();
+          const u = new SpeechSynthesisUtterance(clean);
+          u.rate = 1.05;
+          ttsSuppressUntil = Date.now() + Math.min(9000, Math.max(1500, clean.length * 75));
+          u.onend = () => { ttsSuppressUntil = Date.now() + 300; };
+          window.speechSynthesis.speak(u);
+        } catch (_) {}
+      }
+    };
+  }
+
+  const desktopVoice = createDesktopVoiceEngine();
+  if (isDesktopMode) {
+    const originalHandler = window.onTokiyoEvent;
+    window.onTokiyoEvent = (ev) => {
+      originalHandler(ev);
+      if (ev?.type === "done" && ev.summary) {
+        desktopVoice?.speak(ev.summary);
+      }
+    };
+    const connectSse = () => {
+      const es = new EventSource("/api/events");
+      es.onmessage = (msg) => {
+        try {
+          window.onTokiyoEvent(JSON.parse(msg.data));
+        } catch (_) {}
+      };
+      es.onerror = () => {
+        es.close();
+        setTimeout(connectSse, 1200);
+      };
+    };
+    connectSse();
+  }
+
   // Ask for fresh provider/permission status once the DOM and handler are ready.
   window.addEventListener("load", () => {
     requestStatus(true);
     post({ action: "setAutoSend", enabled: autoSendVoice });
+    desktopVoice?.startIfAuto();
     promptInput.focus();
   });
   window.addEventListener("focus", () => requestStatus(false));

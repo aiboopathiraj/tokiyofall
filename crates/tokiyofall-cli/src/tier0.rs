@@ -22,6 +22,27 @@ pub enum InstantIntent {
     TellDate,
 }
 
+fn primary_mod() -> String {
+    if cfg!(target_os = "macos") {
+        "cmd".into()
+    } else {
+        "ctrl".into()
+    }
+}
+
+fn open_system_url(url: &str) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let status = Command::new("open").arg(url).status()?;
+    #[cfg(target_os = "windows")]
+    let status = Command::new("cmd").args(["/C", "start", "", url]).status()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let status = Command::new("xdg-open").arg(url).status()?;
+    if !status.success() {
+        anyhow::bail!("Failed to open URL {}", url);
+    }
+    Ok(())
+}
+
 /// Strips conversational filler phrases from voice transcripts ("can you please open Safari" -> "open Safari")
 /// while preserving the case of the remainder when slicing from `raw`.
 fn strip_conversational_framing(raw: &str) -> (&str, String) {
@@ -232,39 +253,61 @@ pub fn parse_instant_intent(raw: &str) -> Option<InstantIntent> {
             Some(InstantIntent::Hotkey(vec!["escape".into()]))
         }
         "press tab" | "next field" => Some(InstantIntent::Hotkey(vec!["tab".into()])),
-        "new tab" | "open new tab" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "t".into()])),
-        "close tab" | "close window" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "w".into()])),
+        "new tab" | "open new tab" => Some(InstantIntent::Hotkey(vec![primary_mod(), "t".into()])),
+        "close tab" | "close window" => Some(InstantIntent::Hotkey(vec![primary_mod(), "w".into()])),
         "minimize" | "minimize window" => {
-            Some(InstantIntent::Hotkey(vec!["cmd".into(), "m".into()]))
+            Some(InstantIntent::Hotkey(vec![primary_mod(), "m".into()]))
         }
-        "hide" | "hide window" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "h".into()])),
-        "fullscreen" | "full screen" | "toggle fullscreen" => Some(InstantIntent::Hotkey(vec![
-            "ctrl".into(),
-            "cmd".into(),
-            "f".into(),
-        ])),
+        "hide" | "hide window" => Some(InstantIntent::Hotkey(vec![primary_mod(), "h".into()])),
+        "fullscreen" | "full screen" | "toggle fullscreen" => {
+            if cfg!(target_os = "macos") {
+                Some(InstantIntent::Hotkey(vec![
+                    "ctrl".into(),
+                    "cmd".into(),
+                    "f".into(),
+                ]))
+            } else {
+                Some(InstantIntent::Hotkey(vec!["f11".into()]))
+            }
+        }
         "spotlight" | "open spotlight" => {
-            Some(InstantIntent::Hotkey(vec!["cmd".into(), "space".into()]))
+            Some(InstantIntent::Hotkey(vec![primary_mod(), "space".into()]))
         }
         "reopen tab" | "reopen closed tab" => {
-            Some(InstantIntent::Hotkey(vec!["cmd".into(), "shift".into(), "t".into()]))
+            Some(InstantIntent::Hotkey(vec![primary_mod(), "shift".into(), "t".into()]))
         }
         "refresh" | "reload" | "reload page" => {
-            Some(InstantIntent::Hotkey(vec!["cmd".into(), "r".into()]))
+            Some(InstantIntent::Hotkey(vec![primary_mod(), "r".into()]))
         }
-        "copy" | "copy that" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "c".into()])),
-        "cut" | "cut that" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "x".into()])),
-        "paste" | "paste it" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "v".into()])),
-        "undo" | "undo that" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "z".into()])),
+        "copy" | "copy that" => Some(InstantIntent::Hotkey(vec![primary_mod(), "c".into()])),
+        "cut" | "cut that" => Some(InstantIntent::Hotkey(vec![primary_mod(), "x".into()])),
+        "paste" | "paste it" => Some(InstantIntent::Hotkey(vec![primary_mod(), "v".into()])),
+        "undo" | "undo that" => Some(InstantIntent::Hotkey(vec![primary_mod(), "z".into()])),
         "redo" | "redo that" => {
-            Some(InstantIntent::Hotkey(vec!["cmd".into(), "shift".into(), "z".into()]))
+            Some(InstantIntent::Hotkey(vec![primary_mod(), "shift".into(), "z".into()]))
         }
-        "select all" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "a".into()])),
-        "save" | "save file" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "s".into()])),
-        "go back" | "back" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "[".into()])),
-        "go forward" | "forward" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "]".into()])),
+        "select all" => Some(InstantIntent::Hotkey(vec![primary_mod(), "a".into()])),
+        "save" | "save file" => Some(InstantIntent::Hotkey(vec![primary_mod(), "s".into()])),
+        "go back" | "back" => {
+            if cfg!(target_os = "macos") {
+                Some(InstantIntent::Hotkey(vec!["cmd".into(), "[".into()]))
+            } else {
+                Some(InstantIntent::Hotkey(vec!["alt".into(), "left".into()]))
+            }
+        }
+        "go forward" | "forward" => {
+            if cfg!(target_os = "macos") {
+                Some(InstantIntent::Hotkey(vec!["cmd".into(), "]".into()]))
+            } else {
+                Some(InstantIntent::Hotkey(vec!["alt".into(), "right".into()]))
+            }
+        }
         "switch window" | "next window" | "switch app" => {
-            Some(InstantIntent::Hotkey(vec!["cmd".into(), "tab".into()]))
+            if cfg!(target_os = "macos") {
+                Some(InstantIntent::Hotkey(vec!["cmd".into(), "tab".into()]))
+            } else {
+                Some(InstantIntent::Hotkey(vec!["alt".into(), "tab".into()]))
+            }
         }
         "next tab" | "switch tab" => {
             Some(InstantIntent::Hotkey(vec!["ctrl".into(), "tab".into()]))
@@ -272,16 +315,24 @@ pub fn parse_instant_intent(raw: &str) -> Option<InstantIntent> {
         "previous tab" | "prev tab" => {
             Some(InstantIntent::Hotkey(vec!["ctrl".into(), "shift".into(), "tab".into()]))
         }
-        "zoom in" | "bigger" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "=".into()])),
-        "zoom out" | "smaller" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "-".into()])),
-        "reset zoom" | "actual size" => Some(InstantIntent::Hotkey(vec!["cmd".into(), "0".into()])),
+        "zoom in" | "bigger" => Some(InstantIntent::Hotkey(vec![primary_mod(), "=".into()])),
+        "zoom out" | "smaller" => Some(InstantIntent::Hotkey(vec![primary_mod(), "-".into()])),
+        "reset zoom" | "actual size" => Some(InstantIntent::Hotkey(vec![primary_mod(), "0".into()])),
         "scroll down" | "page down" => Some(InstantIntent::Scroll { dy: -420 }),
         "scroll up" | "page up" => Some(InstantIntent::Scroll { dy: 420 }),
         "scroll to top" | "go to top" | "top of page" => {
-            Some(InstantIntent::Hotkey(vec!["cmd".into(), "up".into()]))
+            if cfg!(target_os = "macos") {
+                Some(InstantIntent::Hotkey(vec!["cmd".into(), "up".into()]))
+            } else {
+                Some(InstantIntent::Hotkey(vec!["ctrl".into(), "home".into()]))
+            }
         }
         "scroll to bottom" | "go to bottom" | "bottom of page" => {
-            Some(InstantIntent::Hotkey(vec!["cmd".into(), "down".into()]))
+            if cfg!(target_os = "macos") {
+                Some(InstantIntent::Hotkey(vec!["cmd".into(), "down".into()]))
+            } else {
+                Some(InstantIntent::Hotkey(vec!["ctrl".into(), "end".into()]))
+            }
         }
         "mute" | "mute volume" | "mute audio" | "mute sound" => {
             Some(InstantIntent::MediaKey("mute"))
@@ -313,30 +364,29 @@ pub async fn execute_instant_intent(
             Ok(format!("Opened {}.", app))
         }
         InstantIntent::OpenUrl(url) => {
-            let status = Command::new("open").arg(url).status()?;
-            if !status.success() {
-                anyhow::bail!("Failed to open URL {}", url);
-            }
+            open_system_url(url)?;
             Ok(format!("Opened {}.", url))
         }
         InstantIntent::OpenAppAndUrl { app, url } => {
-            let status = Command::new("open").args(["-a", app, url]).status()?;
-            if !status.success() {
-                platform.open_app(app)?;
-                let st2 = Command::new("open").arg(url).status()?;
-                if !st2.success() {
-                    anyhow::bail!("Failed to open {} in {}", url, app);
+            #[cfg(target_os = "macos")]
+            {
+                let status = Command::new("open").args(["-a", app, url]).status()?;
+                if !status.success() {
+                    platform.open_app(app)?;
+                    open_system_url(url)?;
                 }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = platform.open_app(app);
+                open_system_url(url)?;
             }
             Ok(format!("Opened {} in {}.", url, app))
         }
         InstantIntent::WebSearch(query) => {
             let encoded = percent_encode(query);
             let url = format!("https://www.google.com/search?q={}", encoded);
-            let status = Command::new("open").arg(&url).status()?;
-            if !status.success() {
-                anyhow::bail!("Failed to launch search for {}", query);
-            }
+            open_system_url(&url)?;
             Ok(format!("Searching Google for \"{}\".", query))
         }
         InstantIntent::TypeText { text, submit } => {
@@ -358,27 +408,60 @@ pub async fn execute_instant_intent(
             Ok(if *dy < 0 { "Scrolled down." } else { "Scrolled up." }.into())
         }
         InstantIntent::MediaKey(kind) => {
-            let script = match *kind {
-                "mute" => "set volume with output muted",
-                "unmute" => "set volume without output muted",
-                "vol_up" => "set volume output volume ((output volume of (get volume settings)) + 12)",
-                "vol_down" => "set volume output volume ((output volume of (get volume settings)) - 12)",
-                _ => "",
-            };
-            if !script.is_empty() {
-                let _ = Command::new("osascript").args(["-e", script]).status()?;
+            #[cfg(target_os = "macos")]
+            {
+                let script = match *kind {
+                    "mute" => "set volume with output muted",
+                    "unmute" => "set volume without output muted",
+                    "vol_up" => "set volume output volume ((output volume of (get volume settings)) + 12)",
+                    "vol_down" => "set volume output volume ((output volume of (get volume settings)) - 12)",
+                    _ => "",
+                };
+                if !script.is_empty() {
+                    let _ = Command::new("osascript").args(["-e", script]).status()?;
+                }
+            }
+            #[cfg(target_os = "windows")]
+            {
+                let key = match *kind {
+                    "mute" | "unmute" => "volume_mute",
+                    "vol_up" => "volume_up",
+                    "vol_down" => "volume_down",
+                    _ => "",
+                };
+                if !key.is_empty() {
+                    platform.press_hotkey(&[key.to_string()]).await?;
+                }
+            }
+            #[cfg(all(unix, not(target_os = "macos")))]
+            {
+                let delta = match *kind {
+                    "mute" | "unmute" => "set-sink-mute @DEFAULT_SINK@ toggle",
+                    "vol_up" => "set-sink-volume @DEFAULT_SINK@ +10%",
+                    "vol_down" => "set-sink-volume @DEFAULT_SINK@ -10%",
+                    _ => "",
+                };
+                if !delta.is_empty() {
+                    let args: Vec<&str> = delta.split_whitespace().collect();
+                    let _ = Command::new("pactl").args(&args).status();
+                }
             }
             Ok(format!("Adjusted audio ({}).", kind))
         }
         InstantIntent::TellTime => {
-            let out = Command::new("date").arg("+%I:%M %p").output()?;
-            let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let t = chrono::Local::now().format("%I:%M %p").to_string();
             Ok(format!("It is {}.", t))
         }
         InstantIntent::TellDate => {
-            let out = Command::new("date").arg("+%A, %B %-d, %Y").output()?;
-            let d = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            Ok(format!("Today is {}.", d))
+            use chrono::Datelike;
+            let now = chrono::Local::now();
+            Ok(format!(
+                "Today is {}, {} {}, {}.",
+                now.format("%A"),
+                now.format("%B"),
+                now.day(),
+                now.format("%Y")
+            ))
         }
     }
 }

@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenCodeProbe {
@@ -85,7 +84,7 @@ pub async fn probe_opencode(binary: &str, serve_url: &str) -> OpenCodeProbe {
                 .to_string()
         });
 
-    let ver_out = Command::new(binary)
+    let ver_out = crate::provider_command(binary)
         .arg("--version")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -115,7 +114,7 @@ pub async fn probe_opencode(binary: &str, serve_url: &str) -> OpenCodeProbe {
         None
     };
 
-    let auth_out = Command::new(binary)
+    let auth_out = crate::provider_command(binary)
         .args(["auth", "list", "--format", "json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -128,7 +127,7 @@ pub async fn probe_opencode(binary: &str, serve_url: &str) -> OpenCodeProbe {
         }
         _ => {
             // Fallback to plain `opencode auth list`
-            match Command::new(binary)
+            match crate::provider_command(binary)
                 .args(["auth", "list"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -146,7 +145,7 @@ pub async fn probe_opencode(binary: &str, serve_url: &str) -> OpenCodeProbe {
     let available_models = if authenticated {
         match tokio::time::timeout(
             Duration::from_millis(1000),
-            Command::new(binary)
+            crate::provider_command(binary)
                 .arg("models")
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())

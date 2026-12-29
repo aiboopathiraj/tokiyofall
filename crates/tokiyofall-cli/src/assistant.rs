@@ -9,11 +9,13 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify, OwnedMutexGuard};
 use tokiyofall_core::{
-    AuditLogger, ContextWindow, Point, ProviderKind, RecipeStore, Rect, RunState, SafetyPolicy,
-    Step, TokiyoConfig,
+    AuditLogger, ContextWindow, Point, ProviderKind, RamSnapshot, RecipeStore, Rect, RunState,
+    SafetyPolicy, Step, TokiyoConfig, TASK_WEIGHT_HEAVY_MB, TASK_WEIGHT_LIGHT_MB,
 };
 use tokiyofall_mcp::{ConfirmCallback, DesktopToolEngine};
 use tokiyofall_overlay::{HudStatus, OverlayController};
@@ -56,17 +58,34 @@ pub enum AssistantOut {
         agy: Value,
         opencode: Value,
         compat: Vec<String>,
+        ram: RamSnapshot,
+    },
+    RamStatus {
+        total_mb: u64,
+        available_mb: u64,
+        usable_mb: u64,
+        allocated_mb: u64,
+        active_tasks: usize,
+        queued_tasks: usize,
+        max_concurrent_tasks: usize,
+        active_task_ids: Vec<String>,
     },
     State {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
         state: String,
         provider: String,
         model: String,
         caption: String,
     },
     Delta {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
         text: String,
     },
     Tool {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
         title: String,
         status: String,
     },
@@ -81,10 +100,14 @@ pub enum AssistantOut {
         label: String,
     },
     ConfirmRequest {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
         id: String,
         reason: String,
     },
     Done {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
         summary: String,
         provider: String,
         model: String,
@@ -95,13 +118,15 @@ pub enum AssistantOut {
         source: String,
     },
     Error {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<String>,
         message: String,
     },
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum AssistantIn {
+pub(crate) enum AssistantIn {
     Doctor,
     Transcribe {
         id: String,
@@ -112,6 +137,8 @@ enum AssistantIn {
         prompt_hint: String,
     },
     Prompt {
+        #[serde(default)]
+        task_id: Option<String>,
         text: String,
         #[serde(default = "default_auto")]
         provider: String,
@@ -127,7 +154,10 @@ enum AssistantIn {
     EndSession {
         session_id: String,
     },
-    Cancel,
+    Cancel {
+        #[serde(default)]
+        task_id: Option<String>,
+    },
     ConfirmReply {
         id: String,
         approved: bool,
@@ -173,11 +203,13 @@ impl GoalSink for StdoutSink {
 
 struct JsonLineSink {
     tx: mpsc::UnboundedSender<AssistantOut>,
+    task_id: Option<String>,
 }
 
 impl GoalSink for JsonLineSink {
     fn on_state(&self, state: &str, provider: &str, model: &str, caption: &str) {
         let _ = self.tx.send(AssistantOut::State {
+            task_id: self.task_id.clone(),
             state: state.into(),
             provider: provider.into(),
             model: model.into(),
@@ -186,14 +218,67 @@ impl GoalSink for JsonLineSink {
     }
 
     fn on_delta(&self, text: &str) {
-        let _ = self.tx.send(AssistantOut::Delta { text: text.into() });
+        let _ = self.tx.send(AssistantOut::Delta {
+            task_id: self.task_id.clone(),
+            text: text.into(),
+        });
     }
 
     fn on_tool(&self, title: &str, status: &str) {
         let _ = self.tx.send(AssistantOut::Tool {
+            task_id: self.task_id.clone(),
             title: title.into(),
             status: status.into(),
         });
+    }
+}
+
+enum BridgeEndpoint {
+    Tcp(String),
+    #[cfg(unix)]
+    Unix(PathBuf),
+}
+
+fn parse_bridge_endpoint(path: &std::path::Path) -> BridgeEndpoint {
+    if let Some(s) = path.to_str() {
+        if let Some(addr) = s.strip_prefix("tcp:") {
+            return BridgeEndpoint::Tcp(addr.to_string());
+        }
+    }
+    #[cfg(unix)]
+    {
+        BridgeEndpoint::Unix(path.to_path_buf())
+    }
+    #[cfg(not(unix))]
+    {
+        BridgeEndpoint::Tcp(path.to_string_lossy().into_owned())
+    }
+}
+
+async fn write_bridge_line_to<W: tokio::io::AsyncWrite + Unpin>(mut stream: W, payload: &[u8]) {
+    let _ = stream.write_all(payload).await;
+    let _ = stream.write_all(b"\n").await;
+    let _ = stream.flush().await;
+}
+
+async fn roundtrip_bridge_line<R, W>(
+    read_half: R,
+    mut write_half: W,
+    payload: &[u8],
+) -> Option<String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if write_half.write_all(payload).await.is_err() || write_half.write_all(b"\n").await.is_err()
+    {
+        return None;
+    }
+    let _ = write_half.flush().await;
+    let mut reader = BufReader::new(read_half).lines();
+    match tokio::time::timeout(Duration::from_secs(60), reader.next_line()).await {
+        Ok(Ok(line)) => line,
+        _ => None,
     }
 }
 
@@ -209,10 +294,20 @@ impl SocketOverlay {
     fn send_fire_and_forget(&self, payload: Value) {
         let path = self.sock_path.clone();
         tokio::spawn(async move {
-            if let Ok(mut stream) = UnixStream::connect(&path).await {
-                if let Ok(line) = serde_json::to_string(&payload) {
-                    let _ = stream.write_all(line.as_bytes()).await;
-                    let _ = stream.write_all(b"\n").await;
+            let Ok(line) = serde_json::to_string(&payload) else {
+                return;
+            };
+            match parse_bridge_endpoint(&path) {
+                BridgeEndpoint::Tcp(addr) => {
+                    if let Ok(stream) = TcpStream::connect(&addr).await {
+                        write_bridge_line_to(stream, line.as_bytes()).await;
+                    }
+                }
+                #[cfg(unix)]
+                BridgeEndpoint::Unix(p) => {
+                    if let Ok(stream) = UnixStream::connect(&p).await {
+                        write_bridge_line_to(stream, line.as_bytes()).await;
+                    }
                 }
             }
         });
@@ -271,9 +366,6 @@ impl ConfirmCallback for SocketConfirm {
         if self.auto_approve {
             return true;
         }
-        let Ok(mut stream) = UnixStream::connect(&self.sock_path).await else {
-            return false;
-        };
         let id = uuid::Uuid::new_v4().to_string();
         let req = json!({
             "type": "confirm_request",
@@ -283,23 +375,30 @@ impl ConfirmCallback for SocketConfirm {
         let Ok(raw) = serde_json::to_string(&req) else {
             return false;
         };
-        if stream.write_all(raw.as_bytes()).await.is_err()
-            || stream.write_all(b"\n").await.is_err()
-        {
-            return false;
-        }
-        let mut reader = BufReader::new(stream).lines();
-        match tokio::time::timeout(Duration::from_secs(60), reader.next_line()).await {
-            Ok(Ok(Some(line))) => serde_json::from_str::<Value>(&line)
-                .ok()
-                .and_then(|v| v.get("approved").and_then(|b| b.as_bool()))
-                .unwrap_or(false),
-            _ => false,
-        }
+        let line = match parse_bridge_endpoint(&self.sock_path) {
+            BridgeEndpoint::Tcp(addr) => {
+                let Ok(stream) = TcpStream::connect(&addr).await else {
+                    return false;
+                };
+                let (r, w) = stream.into_split();
+                roundtrip_bridge_line(r, w, raw.as_bytes()).await
+            }
+            #[cfg(unix)]
+            BridgeEndpoint::Unix(p) => {
+                let Ok(stream) = UnixStream::connect(&p).await else {
+                    return false;
+                };
+                let (r, w) = stream.into_split();
+                roundtrip_bridge_line(r, w, raw.as_bytes()).await
+            }
+        };
+        line.and_then(|s| serde_json::from_str::<Value>(&s).ok())
+            .and_then(|v| v.get("approved").and_then(|b| b.as_bool()))
+            .unwrap_or(false)
     }
 }
 
-struct PendingConfirms {
+pub(crate) struct PendingConfirms {
     map: StdMutex<HashMap<String, oneshot::Sender<bool>>>,
 }
 
@@ -346,10 +445,8 @@ fn acp_workspace_dir() -> String {
     dir.to_string_lossy().into_owned()
 }
 
-/// One warm ACP child process shared by many logical conversation sessions.
-/// Spawning a process is the expensive cold start; `session/new` on an already
-/// warm process is cheap, so conversations get isolated contexts without paying
-/// for a new process or re-sending unrelated history.
+/// One warm ACP child process supporting isolated logical sessions.
+/// Multiple workers may run in parallel up to the RAM-governed `max_acp_workers` limit.
 struct AcpEngine {
     id: String,
     provider: ProviderKind,
@@ -357,13 +454,24 @@ struct AcpEngine {
     supports_image: bool,
     discovered_models: Arc<StdMutex<(Option<String>, Vec<String>)>>,
     active_turn: Arc<StdMutex<Option<ActiveTurn>>>,
-    /// Serializes `session/prompt` turns on the shared process.
-    turn_lock: Mutex<()>,
+    /// Serializes `session/prompt` turns on this worker process (`Arc` for `try_lock_owned`).
+    turn_lock: Arc<Mutex<()>>,
+}
+
+struct WorkerTurnGuard {
+    guard: Option<OwnedMutexGuard<()>>,
+    freed: Arc<Notify>,
+}
+
+impl Drop for WorkerTurnGuard {
+    fn drop(&mut self) {
+        self.guard.take();
+        self.freed.notify_waiters();
+    }
 }
 
 #[derive(Clone)]
 struct ConversationSession {
-    engine_id: String,
     acp_session_id: String,
     turns_used: usize,
     model: String,
@@ -371,13 +479,15 @@ struct ConversationSession {
 }
 
 /// Shared warm runtime used by `assistant-stdio` to eliminate CLI cold-start
-/// and per-turn probe latency, while keeping everything in one continuous session.
+/// and per-turn probe latency, while allowing RAM-bounded concurrent background workers.
 pub struct WarmRuntime {
     probes: Mutex<Option<CachedProbes>>,
-    engines: Mutex<HashMap<ProviderKind, Arc<AcpEngine>>>,
-    sessions: Mutex<HashMap<String, ConversationSession>>,
+    engines: Mutex<HashMap<ProviderKind, Vec<Arc<AcpEngine>>>>,
+    sessions: Mutex<HashMap<(String, String), ConversationSession>>,
     model_cooldowns: Mutex<HashMap<String, Instant>>,
     compat_history: Mutex<HashMap<String, Vec<(String, String)>>>,
+    gui_lock: Arc<Mutex<()>>,
+    worker_freed: Arc<Notify>,
     prewarming: AtomicBool,
     prewarm_done: Notify,
 }
@@ -390,6 +500,8 @@ impl WarmRuntime {
             sessions: Mutex::new(HashMap::new()),
             model_cooldowns: Mutex::new(HashMap::new()),
             compat_history: Mutex::new(HashMap::new()),
+            gui_lock: Arc::new(Mutex::new(())),
+            worker_freed: Arc::new(Notify::new()),
             prewarming: AtomicBool::new(false),
             prewarm_done: Notify::new(),
         })
@@ -460,30 +572,36 @@ impl WarmRuntime {
                 Ok(engine) => {
                     let eng = {
                         let mut engines = rt.engines.lock().await;
-                        engines.entry(provider).or_insert(engine).clone()
+                        let pool = engines.entry(provider).or_default();
+                        if pool.is_empty() {
+                            pool.push(engine.clone());
+                        }
+                        pool[0].clone()
                     };
                     // Also pre-create the single `"main"` ACP session in the background
                     // so the first voice command pays zero `session/new` / MCP boot latency.
-                    let _turn_guard = eng.turn_lock.lock().await;
-                    let warm_model = if provider == ProviderKind::OpenCode {
-                        OPENCODE_DEFAULT_MODEL
-                    } else {
-                        cfg.providers.agy.default_model.as_str()
-                    };
-                    if let Err(e) = rt
-                        .ensure_conversation_session(
-                            &eng,
-                            "main",
-                            warm_model,
-                            "low",
-                            false,
-                            sock_path.as_ref(),
-                            cfg.vision.session_rollover_turns,
-                        )
-                        .await
-                    {
-                        tracing::debug!("background session prewarm skipped: {}", e);
+                    if let Ok(_turn_guard) = eng.turn_lock.clone().try_lock_owned() {
+                        let warm_model = if provider == ProviderKind::OpenCode {
+                            OPENCODE_DEFAULT_MODEL
+                        } else {
+                            cfg.providers.agy.default_model.as_str()
+                        };
+                        if let Err(e) = rt
+                            .ensure_conversation_session(
+                                &eng,
+                                "main",
+                                warm_model,
+                                "low",
+                                false,
+                                sock_path.as_ref(),
+                                cfg.vision.session_rollover_turns,
+                            )
+                            .await
+                        {
+                            tracing::debug!("background session prewarm skipped: {}", e);
+                        }
                     }
+                    rt.worker_freed.notify_waiters();
                 }
                 Err(e) => {
                     tracing::warn!("background ACP prewarm failed for {:?}: {}", provider, e);
@@ -514,50 +632,138 @@ impl WarmRuntime {
         (agy, opencode)
     }
 
-    async fn acquire_engine(
+    /// Acquires the single persistent ACP worker for `provider` (spawning at most ONE
+    /// process per provider so OpenCode / agy keeps one clean continuous session).
+    /// Returns immediately if idle, or waits cleanly until the in-flight turn completes.
+    async fn acquire_worker_engine(
         &self,
         provider: ProviderKind,
         cfg: &TokiyoConfig,
-    ) -> Result<Arc<AcpEngine>> {
-        if let Some(engine) = self.engines.lock().await.get(&provider) {
-            return Ok(engine.clone());
-        }
-        if self.prewarming.load(Ordering::SeqCst) {
-            // Register the waiter before re-checking so a completing prewarm cannot be missed.
-            let notified = self.prewarm_done.notified();
-            if self.prewarming.load(Ordering::SeqCst) {
-                let _ = tokio::time::timeout(Duration::from_secs(6), notified).await;
+        aborted: &AtomicBool,
+    ) -> Result<(Arc<AcpEngine>, WorkerTurnGuard)> {
+        loop {
+            if aborted.load(Ordering::Relaxed) {
+                bail!("Cancelled by user.");
+            }
+
+            {
+                let pool_empty = self
+                    .engines
+                    .lock()
+                    .await
+                    .get(&provider)
+                    .map(|v| v.is_empty())
+                    .unwrap_or(true);
+                if pool_empty && self.prewarming.load(Ordering::SeqCst) {
+                    let notified = self.prewarm_done.notified();
+                    if self.prewarming.load(Ordering::SeqCst) {
+                        let _ = tokio::time::timeout(Duration::from_secs(6), notified).await;
+                    }
+                }
+            }
+
+            let mut should_spawn = false;
+            {
+                let engines = self.engines.lock().await;
+                if let Some(pool) = engines.get(&provider) {
+                    if let Some(eng) = pool.first() {
+                        if let Ok(guard) = eng.turn_lock.clone().try_lock_owned() {
+                            return Ok((
+                                eng.clone(),
+                                WorkerTurnGuard {
+                                    guard: Some(guard),
+                                    freed: self.worker_freed.clone(),
+                                },
+                            ));
+                        }
+                    } else {
+                        should_spawn = true;
+                    }
+                } else {
+                    should_spawn = true;
+                }
+            }
+
+            if should_spawn {
+                let engine = spawn_engine(provider, cfg).await?;
+                let guard = engine
+                    .turn_lock
+                    .clone()
+                    .try_lock_owned()
+                    .expect("freshly spawned worker is idle");
+                self.engines
+                    .lock()
+                    .await
+                    .entry(provider)
+                    .or_default()
+                    .push(engine.clone());
+                return Ok((
+                    engine,
+                    WorkerTurnGuard {
+                        guard: Some(guard),
+                        freed: self.worker_freed.clone(),
+                    },
+                ));
+            }
+
+            let notified = self.worker_freed.notified();
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(80)) => {}
             }
         }
-        let mut engines = self.engines.lock().await;
-        if let Some(engine) = engines.get(&provider) {
-            return Ok(engine.clone());
+    }
+
+    async fn is_provider_turn_busy(&self, provider: ProviderKind) -> bool {
+        let engines = self.engines.lock().await;
+        let Some(pool) = engines.get(&provider) else {
+            return false;
+        };
+        let Some(eng) = pool.first() else {
+            return false;
+        };
+        let busy = eng.turn_lock.try_lock().is_err();
+        busy
+    }
+
+    async fn any_discovered_models(&self, provider: ProviderKind) -> (Option<String>, Vec<String>) {
+        let guard = self.engines.lock().await;
+        if let Some(pool) = guard.get(&provider) {
+            for eng in pool {
+                let res = eng
+                    .discovered_models
+                    .lock()
+                    .expect("discovered models lock")
+                    .clone();
+                if !res.1.is_empty() || res.0.is_some() {
+                    return res;
+                }
+            }
         }
-        let engine = spawn_engine(provider, cfg).await?;
-        engines.insert(provider, engine.clone());
-        Ok(engine)
+        (None, Vec::new())
     }
 
     async fn evict_engine(&self, provider: ProviderKind, engine_id: &str) {
         let removed = {
             let mut engines = self.engines.lock().await;
-            if engines
-                .get(&provider)
-                .map(|e| e.id == engine_id)
-                .unwrap_or(false)
-            {
-                engines.remove(&provider)
+            if let Some(pool) = engines.get_mut(&provider) {
+                if let Some(pos) = pool.iter().position(|e| e.id == engine_id) {
+                    Some(pool.remove(pos))
+                } else {
+                    None
+                }
             } else {
                 None
             }
         };
         {
             let mut sessions = self.sessions.lock().await;
-            sessions.retain(|_, s| s.engine_id != engine_id);
+            sessions.retain(|(eid, _), _| eid != engine_id);
         }
         if let Some(engine) = removed {
             engine.client.shutdown().await;
         }
+        self.worker_freed.notify_waiters();
     }
 
     async fn ensure_conversation_session(
@@ -570,18 +776,15 @@ impl WarmRuntime {
         ui_sock: Option<&PathBuf>,
         _rollover_turns: usize,
     ) -> Result<String> {
+        let sess_key = (engine.id.clone(), conversation_key.to_string());
         let existing = {
             let sessions = self.sessions.lock().await;
-            sessions.get(conversation_key).and_then(|s| {
-                if s.engine_id == engine.id {
-                    Some((
-                        s.acp_session_id.clone(),
-                        s.model.clone(),
-                        s.effort.clone(),
-                    ))
-                } else {
-                    None
-                }
+            sessions.get(&sess_key).map(|s| {
+                (
+                    s.acp_session_id.clone(),
+                    s.model.clone(),
+                    s.effort.clone(),
+                )
             })
         };
 
@@ -604,7 +807,7 @@ impl WarmRuntime {
                                 .await;
                         }
                         let mut sessions = self.sessions.lock().await;
-                        if let Some(s) = sessions.get_mut(conversation_key) {
+                        if let Some(s) = sessions.get_mut(&sess_key) {
                             s.model = model.to_string();
                         }
                     } else {
@@ -615,7 +818,7 @@ impl WarmRuntime {
                         {
                             Ok(_) => {
                                 let mut sessions = self.sessions.lock().await;
-                                if let Some(s) = sessions.get_mut(conversation_key) {
+                                if let Some(s) = sessions.get_mut(&sess_key) {
                                     s.model = model.to_string();
                                 }
                             }
@@ -640,7 +843,7 @@ impl WarmRuntime {
                         tracing::warn!("failed to set ACP effort '{}': {}", effort, e);
                     } else {
                         let mut sessions = self.sessions.lock().await;
-                        if let Some(s) = sessions.get_mut(conversation_key) {
+                        if let Some(s) = sessions.get_mut(&sess_key) {
                             s.effort = effort.to_string();
                         }
                     }
@@ -703,9 +906,8 @@ impl WarmRuntime {
                             .unwrap_or_else(|| OPENCODE_DEFAULT_MODEL.to_string());
                         let mut sessions = self.sessions.lock().await;
                         sessions.insert(
-                            conversation_key.to_string(),
+                            sess_key,
                             ConversationSession {
-                                engine_id: engine.id.clone(),
                                 acp_session_id: sid,
                                 turns_used: 0,
                                 model: fallback_label,
@@ -727,9 +929,8 @@ impl WarmRuntime {
 
         let mut sessions = self.sessions.lock().await;
         sessions.insert(
-            conversation_key.to_string(),
+            sess_key,
             ConversationSession {
-                engine_id: engine.id.clone(),
                 acp_session_id: sid.clone(),
                 turns_used: 0,
                 model: model.to_string(),
@@ -739,29 +940,35 @@ impl WarmRuntime {
         Ok(sid)
     }
 
-    async fn mark_turn_complete(&self, conversation_key: &str, acp_sid: &str) {
+    async fn mark_turn_complete(&self, engine_id: &str, conversation_key: &str, acp_sid: &str) {
         let mut sessions = self.sessions.lock().await;
-        if let Some(s) = sessions.get_mut(conversation_key) {
+        if let Some(s) = sessions.get_mut(&(engine_id.to_string(), conversation_key.to_string())) {
             if s.acp_session_id == acp_sid {
                 s.turns_used += 1;
             }
         }
     }
 
-    async fn drop_conversation(&self, conversation_key: &str) {
-        self.sessions.lock().await.remove(conversation_key);
+    async fn drop_conversation_on_engine(&self, engine_id: &str, conversation_key: &str) {
+        self.sessions
+            .lock()
+            .await
+            .remove(&(engine_id.to_string(), conversation_key.to_string()));
     }
 
     /// Releases the logical conversation session (called only on explicit reset).
     pub async fn end_session(&self, conversation_key: &str) {
-        self.drop_conversation(conversation_key).await;
+        self.sessions
+            .lock()
+            .await
+            .retain(|(_, conv), _| conv != conversation_key);
         self.compat_history.lock().await.remove(conversation_key);
     }
 
-    async fn shutdown_all(&self) {
+    pub(crate) async fn shutdown_all(&self) {
         let engines: Vec<Arc<AcpEngine>> = {
             let mut guard = self.engines.lock().await;
-            guard.drain().map(|(_, e)| e).collect()
+            guard.drain().flat_map(|(_, pool)| pool).collect()
         };
         for engine in engines {
             engine.client.shutdown().await;
@@ -843,7 +1050,7 @@ async fn spawn_engine(provider: ProviderKind, cfg: &TokiyoConfig) -> Result<Arc<
         supports_image: caps.supports_image_prompt,
         discovered_models: Arc::new(StdMutex::new((None, Vec::new()))),
         active_turn,
-        turn_lock: Mutex::new(()),
+        turn_lock: Arc::new(Mutex::new(())),
     }))
 }
 
@@ -861,61 +1068,523 @@ fn push_error(errors: &mut Vec<String>, msg: String) {
     errors.push(short);
 }
 
-async fn spawn_ui_bridge(
-    sock_path: PathBuf,
+async fn serve_ui_bridge_conn<R, W>(
+    read_half: R,
+    mut write_half: W,
+    tx: mpsc::UnboundedSender<AssistantOut>,
+    confirms: Arc<PendingConfirms>,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut lines = BufReader::new(read_half).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match val.get("type").and_then(|t| t.as_str()) {
+            Some("overlay_highlight") => {
+                if let Ok(rect) = serde_json::from_value::<Rect>(val["rect"].clone()) {
+                    let _ = tx.send(AssistantOut::OverlayHighlight {
+                        rect,
+                        label: val["label"].as_str().unwrap_or("").into(),
+                        duration_ms: val["duration_ms"].as_u64().unwrap_or(900),
+                    });
+                }
+            }
+            Some("overlay_click") => {
+                let _ = tx.send(AssistantOut::OverlayClick {
+                    x: val["x"].as_f64().unwrap_or(0.0) as f32,
+                    y: val["y"].as_f64().unwrap_or(0.0) as f32,
+                    label: val["label"].as_str().unwrap_or("").into(),
+                });
+            }
+            Some("confirm_request") => {
+                let id = val["id"].as_str().unwrap_or("").to_string();
+                let reason = val["reason"].as_str().unwrap_or("Confirm action").to_string();
+                let (r_tx, r_rx) = oneshot::channel();
+                confirms.insert(id.clone(), r_tx);
+                let _ = tx.send(AssistantOut::ConfirmRequest {
+                    task_id: None,
+                    id,
+                    reason,
+                });
+                let approved = r_rx.await.unwrap_or(false);
+                let reply = json!({ "approved": approved }).to_string();
+                let _ = write_half.write_all(reply.as_bytes()).await;
+                let _ = write_half.write_all(b"\n").await;
+                let _ = write_half.flush().await;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg_attr(unix, allow(dead_code))]
+async fn spawn_tcp_ui_bridge(
     out_tx: mpsc::UnboundedSender<AssistantOut>,
     pending_confirms: Arc<PendingConfirms>,
-) -> Result<tokio::task::JoinHandle<()>> {
-    let _ = std::fs::remove_file(&sock_path);
-    let listener = UnixListener::bind(&sock_path)?;
-
+) -> Result<(PathBuf, tokio::task::JoinHandle<()>)> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let addr = listener.local_addr()?;
     let handle = tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
             let tx = out_tx.clone();
             let confirms = pending_confirms.clone();
             tokio::spawn(async move {
-                let (read_half, mut write_half) = stream.into_split();
-                let mut lines = BufReader::new(read_half).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let Ok(val) = serde_json::from_str::<Value>(&line) else {
-                        continue;
-                    };
-                    match val.get("type").and_then(|t| t.as_str()) {
-                        Some("overlay_highlight") => {
-                            if let Ok(rect) = serde_json::from_value::<Rect>(val["rect"].clone()) {
-                                let _ = tx.send(AssistantOut::OverlayHighlight {
-                                    rect,
-                                    label: val["label"].as_str().unwrap_or("").into(),
-                                    duration_ms: val["duration_ms"].as_u64().unwrap_or(900),
-                                });
-                            }
-                        }
-                        Some("overlay_click") => {
-                            let _ = tx.send(AssistantOut::OverlayClick {
-                                x: val["x"].as_f64().unwrap_or(0.0) as f32,
-                                y: val["y"].as_f64().unwrap_or(0.0) as f32,
-                                label: val["label"].as_str().unwrap_or("").into(),
-                            });
-                        }
-                        Some("confirm_request") => {
-                            let id = val["id"].as_str().unwrap_or("").to_string();
-                            let reason =
-                                val["reason"].as_str().unwrap_or("Confirm action").to_string();
-                            let (r_tx, r_rx) = oneshot::channel();
-                            confirms.insert(id.clone(), r_tx);
-                            let _ = tx.send(AssistantOut::ConfirmRequest { id, reason });
-                            let approved = r_rx.await.unwrap_or(false);
-                            let reply = json!({ "approved": approved }).to_string();
-                            let _ = write_half.write_all(reply.as_bytes()).await;
-                            let _ = write_half.write_all(b"\n").await;
-                        }
-                        _ => {}
-                    }
-                }
+                let (r, w) = stream.into_split();
+                serve_ui_bridge_conn(r, w, tx, confirms).await;
             });
         }
     });
-    Ok(handle)
+    Ok((PathBuf::from(format!("tcp:{}", addr)), handle))
+}
+
+async fn spawn_ui_bridge(
+    out_tx: mpsc::UnboundedSender<AssistantOut>,
+    pending_confirms: Arc<PendingConfirms>,
+) -> Result<(PathBuf, tokio::task::JoinHandle<()>)> {
+    #[cfg(unix)]
+    {
+        let sock_path = PathBuf::from(format!("/tmp/tokiyofall-ui-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path)?;
+        let handle = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let tx = out_tx.clone();
+                let confirms = pending_confirms.clone();
+                tokio::spawn(async move {
+                    let (r, w) = stream.into_split();
+                    serve_ui_bridge_conn(r, w, tx, confirms).await;
+                });
+            }
+        });
+        Ok((sock_path, handle))
+    }
+    #[cfg(not(unix))]
+    {
+        spawn_tcp_ui_bridge(out_tx, pending_confirms).await
+    }
+}
+
+#[derive(Clone)]
+struct ActiveTaskEntry {
+    cancel: Arc<AtomicBool>,
+    weight_mb: u64,
+}
+
+#[derive(Default)]
+struct GovernorState {
+    active: HashMap<String, ActiveTaskEntry>,
+    queued: HashMap<String, Arc<AtomicBool>>,
+    allocated_mb: u64,
+}
+
+/// Live RAM-aware background concurrency scheduler. Admits multiple concurrent
+/// tasks dynamically up to `(available_ram - os_reserve) / weight`, queuing cleanly
+/// under memory pressure and immediately waking waiters as tasks complete or RAM frees.
+struct TaskGovernor {
+    state: Mutex<GovernorState>,
+    notify: Arc<Notify>,
+}
+
+struct TaskSlotPermit {
+    task_id: String,
+    weight_mb: u64,
+    governor: Arc<TaskGovernor>,
+    out_tx: mpsc::UnboundedSender<AssistantOut>,
+}
+
+impl Drop for TaskSlotPermit {
+    fn drop(&mut self) {
+        let gov = self.governor.clone();
+        let tid = self.task_id.clone();
+        let weight = self.weight_mb;
+        let tx = self.out_tx.clone();
+        tokio::spawn(async move {
+            {
+                let mut st = gov.state.lock().await;
+                if let Some(removed) = st.active.remove(&tid) {
+                    st.allocated_mb = st.allocated_mb.saturating_sub(removed.weight_mb);
+                } else {
+                    st.allocated_mb = st.allocated_mb.saturating_sub(weight);
+                }
+            }
+            gov.notify.notify_waiters();
+            gov.emit_ram_status(&tx).await;
+        });
+    }
+}
+
+struct QueuedTaskGuard {
+    task_id: String,
+    governor: Arc<TaskGovernor>,
+}
+
+impl Drop for QueuedTaskGuard {
+    fn drop(&mut self) {
+        let gov = self.governor.clone();
+        let tid = self.task_id.clone();
+        tokio::spawn(async move {
+            gov.state.lock().await.queued.remove(&tid);
+            gov.notify.notify_waiters();
+        });
+    }
+}
+
+impl TaskGovernor {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(GovernorState::default()),
+            notify: Arc::new(Notify::new()),
+        })
+    }
+
+    async fn emit_ram_status(&self, out_tx: &mpsc::UnboundedSender<AssistantOut>) {
+        let snap = RamSnapshot::sample();
+        let st = self.state.lock().await;
+        let mut active_task_ids: Vec<String> = st.active.keys().cloned().collect();
+        active_task_ids.sort();
+        let _ = out_tx.send(AssistantOut::RamStatus {
+            total_mb: snap.total_mb,
+            available_mb: snap.available_mb,
+            usable_mb: snap.usable_mb,
+            allocated_mb: st.allocated_mb,
+            active_tasks: st.active.len(),
+            queued_tasks: st.queued.len(),
+            max_concurrent_tasks: snap.max_concurrent_tasks,
+            active_task_ids,
+        });
+    }
+
+    async fn cancel_task(&self, target_task_id: Option<&str>) -> Vec<String> {
+        let mut cancelled = Vec::new();
+        let st = self.state.lock().await;
+        match target_task_id {
+            Some(tid) => {
+                if let Some(entry) = st.active.get(tid) {
+                    entry.cancel.store(true, Ordering::Relaxed);
+                    cancelled.push(tid.to_string());
+                }
+                if let Some(flag) = st.queued.get(tid) {
+                    flag.store(true, Ordering::Relaxed);
+                    cancelled.push(tid.to_string());
+                }
+            }
+            None => {
+                for (tid, entry) in &st.active {
+                    entry.cancel.store(true, Ordering::Relaxed);
+                    cancelled.push(tid.clone());
+                }
+                for (tid, flag) in &st.queued {
+                    flag.store(true, Ordering::Relaxed);
+                    if !cancelled.contains(tid) {
+                        cancelled.push(tid.clone());
+                    }
+                }
+            }
+        }
+        drop(st);
+        self.notify.notify_waiters();
+        cancelled
+    }
+
+    async fn acquire_slot(
+        self: &Arc<Self>,
+        task_id: &str,
+        needs_screen: bool,
+        cancel: &Arc<AtomicBool>,
+        out_tx: &mpsc::UnboundedSender<AssistantOut>,
+    ) -> Option<TaskSlotPermit> {
+        let weight_mb = if needs_screen {
+            TASK_WEIGHT_HEAVY_MB
+        } else {
+            TASK_WEIGHT_LIGHT_MB
+        };
+        let mut queued_guard: Option<QueuedTaskGuard> = None;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return None;
+            }
+            let snap = RamSnapshot::sample();
+            let mut st = self.state.lock().await;
+            let budget_mb = snap.task_budget_mb();
+            let fits_budget = st.active.is_empty()
+                || (st.allocated_mb.saturating_add(weight_mb) <= budget_mb
+                    && st.active.len() < snap.max_concurrent_tasks);
+
+            if fits_budget {
+                st.queued.remove(task_id);
+                st.allocated_mb = st.allocated_mb.saturating_add(weight_mb);
+                st.active.insert(
+                    task_id.to_string(),
+                    ActiveTaskEntry {
+                        cancel: cancel.clone(),
+                        weight_mb,
+                    },
+                );
+                drop(st);
+                drop(queued_guard);
+                self.emit_ram_status(out_tx).await;
+                return Some(TaskSlotPermit {
+                    task_id: task_id.to_string(),
+                    weight_mb,
+                    governor: self.clone(),
+                    out_tx: out_tx.clone(),
+                });
+            }
+
+            if queued_guard.is_none() {
+                st.queued.insert(task_id.to_string(), cancel.clone());
+                drop(st);
+                queued_guard = Some(QueuedTaskGuard {
+                    task_id: task_id.to_string(),
+                    governor: self.clone(),
+                });
+                let _ = out_tx.send(AssistantOut::State {
+                    task_id: Some(task_id.to_string()),
+                    state: "queued".into(),
+                    provider: String::new(),
+                    model: String::new(),
+                    caption: format!("Queued ({} MB free · waiting for RAM slot)…", snap.available_mb),
+                });
+                self.emit_ram_status(out_tx).await;
+            } else {
+                drop(st);
+            }
+
+            let notified = self.notify.notified();
+            tokio::select! {
+                _ = notified => {}
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+    }
+}
+
+/// Shared warm assistant session coordinator used by both `assistant-stdio`
+/// (native macOS / piped CLI hosts) and `tokiyofall desktop` (HTTP/SSE + browser/Windows UI).
+pub(crate) struct AssistantHub {
+    pub cfg: TokiyoConfig,
+    pub platform: Arc<dyn PlatformBackend>,
+    pub out_tx: mpsc::UnboundedSender<AssistantOut>,
+    pub sock_path: PathBuf,
+    pub pending_confirms: Arc<PendingConfirms>,
+    pub runtime: Arc<WarmRuntime>,
+    governor: Arc<TaskGovernor>,
+    bridge_handle: tokio::task::JoinHandle<()>,
+    ram_ticker: tokio::task::JoinHandle<()>,
+}
+
+impl AssistantHub {
+    pub(crate) async fn start(
+        cfg: TokiyoConfig,
+        platform: Arc<dyn PlatformBackend>,
+        out_tx: mpsc::UnboundedSender<AssistantOut>,
+    ) -> Result<Self> {
+        let pending_confirms = Arc::new(PendingConfirms::new());
+        let (sock_path, bridge_handle) =
+            spawn_ui_bridge(out_tx.clone(), pending_confirms.clone()).await?;
+        let runtime = WarmRuntime::new();
+        let governor = TaskGovernor::new();
+
+        let (agy_p, oc_p) = emit_status(&cfg, platform.as_ref(), &runtime, &out_tx).await;
+        governor.emit_ram_status(&out_tx).await;
+        if cfg.providers.warm_processes {
+            let agy_low = agy_p
+                .quota
+                .as_ref()
+                .and_then(|q| q.min_remaining)
+                .map(|m| m < 0.15)
+                .unwrap_or(false);
+            let oc_ready = oc_p.installed && oc_p.authenticated;
+            let prewarm_prov = if oc_ready && (agy_low || !agy_p.installed) {
+                Some(ProviderKind::OpenCode)
+            } else if agy_p.installed && !agy_low {
+                Some(ProviderKind::Agy)
+            } else if oc_ready {
+                Some(ProviderKind::OpenCode)
+            } else if agy_p.installed {
+                Some(ProviderKind::Agy)
+            } else {
+                None
+            };
+
+            if let Some(prov) = prewarm_prov {
+                runtime.spawn_background_prewarm(prov, cfg.clone(), Some(sock_path.clone()));
+            }
+        }
+
+        let ram_tx = out_tx.clone();
+        let ram_gov = governor.clone();
+        let ram_ticker = tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(4));
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                ram_gov.emit_ram_status(&ram_tx).await;
+            }
+        });
+
+        Ok(Self {
+            cfg,
+            platform,
+            out_tx,
+            sock_path,
+            pending_confirms,
+            runtime,
+            governor,
+            bridge_handle,
+            ram_ticker,
+        })
+    }
+
+    pub(crate) async fn emit_snapshot(&self) {
+        let _ = emit_status(&self.cfg, self.platform.as_ref(), &self.runtime, &self.out_tx).await;
+        self.governor.emit_ram_status(&self.out_tx).await;
+    }
+
+    /// Dispatches one frontend command. Returns `false` when the client requests shutdown.
+    pub(crate) async fn dispatch(&self, cmd: AssistantIn) -> bool {
+        match cmd {
+            AssistantIn::Quit => return false,
+            AssistantIn::Doctor => {
+                self.emit_snapshot().await;
+            }
+            AssistantIn::Transcribe {
+                id,
+                wav_path,
+                fallback_text,
+                prompt_hint,
+            } => {
+                let tx_c = self.out_tx.clone();
+                tokio::spawn(async move {
+                    let path = PathBuf::from(&wav_path);
+                    let (text, source) = match transcribe_wav_file(&path, &prompt_hint).await {
+                        Ok((txt, src)) => {
+                            let chosen = if txt.trim().is_empty() {
+                                fallback_text.trim().to_string()
+                            } else {
+                                txt
+                            };
+                            (chosen, src)
+                        }
+                        Err(e) => {
+                            tracing::debug!("fast STT skipped/failed: {}", e);
+                            (fallback_text.trim().to_string(), "apple-speech".to_string())
+                        }
+                    };
+                    let _ = std::fs::remove_file(&path);
+                    let _ = tx_c.send(AssistantOut::Transcribed { id, text, source });
+                });
+            }
+            AssistantIn::ConfirmReply { id, approved } => {
+                self.pending_confirms.resolve(&id, approved);
+            }
+            AssistantIn::Cancel { task_id } => {
+                let cancelled = self.governor.cancel_task(task_id.as_deref()).await;
+                for tid in cancelled {
+                    let _ = self.out_tx.send(AssistantOut::State {
+                        task_id: Some(tid),
+                        state: "paused".into(),
+                        provider: String::new(),
+                        model: String::new(),
+                        caption: "Cancelled by user".into(),
+                    });
+                }
+            }
+            AssistantIn::EndSession { session_id } => {
+                self.runtime
+                    .end_session(&normalize_session_key(Some(&session_id)))
+                    .await;
+            }
+            AssistantIn::Prompt {
+                task_id,
+                text,
+                provider,
+                auto_approve,
+                session_id,
+            } => {
+                let resolved_task_id = task_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("task-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+                let cancel_flag = Arc::new(AtomicBool::new(false));
+                let conversation_key = normalize_session_key(session_id.as_deref());
+                let needs_screen = goal_needs_screen(&text);
+
+                let cfg_c = self.cfg.clone();
+                let plat_c = self.platform.clone();
+                let tx_c = self.out_tx.clone();
+                let sock_c = self.sock_path.clone();
+                let rt_c = self.runtime.clone();
+                let gov_c = self.governor.clone();
+
+                tokio::spawn(async move {
+                    let Some(_permit) = gov_c
+                        .acquire_slot(&resolved_task_id, needs_screen, &cancel_flag, &tx_c)
+                        .await
+                    else {
+                        let _ = tx_c.send(AssistantOut::Done {
+                            task_id: Some(resolved_task_id.clone()),
+                            summary: "Cancelled before starting.".into(),
+                            provider: "user".into(),
+                            model: "paused".into(),
+                        });
+                        return;
+                    };
+
+                    let sink = Arc::new(JsonLineSink {
+                        tx: tx_c.clone(),
+                        task_id: Some(resolved_task_id.clone()),
+                    });
+                    let res = execute_goal(
+                        cfg_c,
+                        plat_c,
+                        text,
+                        ProviderChoice::from_str(&provider),
+                        16,
+                        auto_approve,
+                        Some(sock_c),
+                        cancel_flag,
+                        sink,
+                        Some(rt_c),
+                        Some(conversation_key),
+                    )
+                    .await;
+
+                    match res {
+                        Ok((used_provider, used_model, summary)) => {
+                            let _ = tx_c.send(AssistantOut::Done {
+                                task_id: Some(resolved_task_id),
+                                summary,
+                                provider: used_provider,
+                                model: used_model,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = tx_c.send(AssistantOut::Error {
+                                task_id: Some(resolved_task_id),
+                                message: e.to_string(),
+                            });
+                        }
+                    }
+                });
+            }
+        }
+        true
+    }
+
+    pub(crate) async fn shutdown(self) {
+        self.ram_ticker.abort();
+        let _ = self.governor.cancel_task(None).await;
+        self.runtime.shutdown_all().await;
+        self.bridge_handle.abort();
+        if !self.sock_path.to_string_lossy().starts_with("tcp:") {
+            let _ = std::fs::remove_file(&self.sock_path);
+        }
+    }
 }
 
 pub async fn run_assistant_stdio(
@@ -938,40 +1607,7 @@ pub async fn run_assistant_stdio(
         }
     });
 
-    let sock_path = PathBuf::from(format!("/tmp/tokiyofall-ui-{}.sock", std::process::id()));
-    let pending_confirms = Arc::new(PendingConfirms::new());
-    let bridge_handle =
-        spawn_ui_bridge(sock_path.clone(), out_tx.clone(), pending_confirms.clone()).await?;
-    let runtime = WarmRuntime::new();
-
-    // Probe providers once at startup and pre-warm ACP in background for instant Skydive launch
-    let (agy_p, oc_p) = emit_status(&cfg, platform.as_ref(), &runtime, &out_tx).await;
-    if cfg.providers.warm_processes {
-        let agy_low = agy_p
-            .quota
-            .as_ref()
-            .and_then(|q| q.min_remaining)
-            .map(|m| m < 0.15)
-            .unwrap_or(false);
-        let oc_ready = oc_p.installed && oc_p.authenticated;
-        let prewarm_prov = if oc_ready && (agy_low || !agy_p.installed) {
-            Some(ProviderKind::OpenCode)
-        } else if agy_p.installed && !agy_low {
-            Some(ProviderKind::Agy)
-        } else if oc_ready {
-            Some(ProviderKind::OpenCode)
-        } else if agy_p.installed {
-            Some(ProviderKind::Agy)
-        } else {
-            None
-        };
-
-        if let Some(prov) = prewarm_prov {
-            runtime.spawn_background_prewarm(prov, cfg.clone(), Some(sock_path.clone()));
-        }
-    }
-
-    let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+    let hub = AssistantHub::start(cfg, platform, out_tx.clone()).await?;
     let mut stdin_lines = BufReader::new(tokio::io::stdin()).lines();
 
     while let Ok(Some(line)) = stdin_lines.next_line().await {
@@ -981,147 +1617,18 @@ pub async fn run_assistant_stdio(
         }
         let Ok(cmd) = serde_json::from_str::<AssistantIn>(trimmed) else {
             let _ = out_tx.send(AssistantOut::Error {
+                task_id: None,
                 message: format!("Invalid assistant JSON command: {}", trimmed),
             });
             continue;
         };
 
-        match cmd {
-            AssistantIn::Quit => break,
-            AssistantIn::Doctor => {
-                let _ = emit_status(&cfg, platform.as_ref(), &runtime, &out_tx).await;
-            }
-            AssistantIn::Transcribe {
-                id,
-                wav_path,
-                fallback_text,
-                prompt_hint,
-            } => {
-                let tx_c = out_tx.clone();
-                tokio::spawn(async move {
-                    let path = PathBuf::from(&wav_path);
-                    let (text, source) = match transcribe_wav_file(&path, &prompt_hint).await {
-                        Ok((txt, src)) => {
-                            let chosen = if txt.trim().is_empty() {
-                                fallback_text.trim().to_string()
-                            } else {
-                                txt
-                            };
-                            (chosen, src)
-                        }
-                        Err(e) => {
-                            tracing::debug!("fast STT skipped/failed: {}", e);
-                            (fallback_text.trim().to_string(), "apple-speech".to_string())
-                        }
-                    };
-                    let _ = std::fs::remove_file(&path);
-                    let _ = tx_c.send(AssistantOut::Transcribed { id, text, source });
-                });
-            }
-            AssistantIn::ConfirmReply { id, approved } => {
-                pending_confirms.resolve(&id, approved);
-            }
-            AssistantIn::Cancel => {
-                // Only transition to paused when a turn is actually in flight.
-                // Cancelling while idle (e.g. "New Chat") must not overwrite the
-                // caption with "Cancelled by user".
-                if let Some(flag) = active_cancel.lock().await.take() {
-                    flag.store(true, Ordering::Relaxed);
-                    let _ = out_tx.send(AssistantOut::State {
-                        state: "paused".into(),
-                        provider: String::new(),
-                        model: String::new(),
-                        caption: "Cancelled by user".into(),
-                    });
-                }
-            }
-            AssistantIn::EndSession { session_id } => {
-                runtime
-                    .end_session(&normalize_session_key(Some(&session_id)))
-                    .await;
-            }
-            AssistantIn::Prompt {
-                text,
-                provider,
-                auto_approve,
-                session_id,
-            } => {
-                if let Some(prev) = active_cancel.lock().await.take() {
-                    prev.store(true, Ordering::Relaxed);
-                }
-                let cancel_flag = Arc::new(AtomicBool::new(false));
-                *active_cancel.lock().await = Some(cancel_flag.clone());
-                let conversation_key = normalize_session_key(session_id.as_deref());
-
-                let cfg_c = cfg.clone();
-                let plat_c = platform.clone();
-                let tx_c = out_tx.clone();
-                let sock_c = sock_path.clone();
-                let rt_c = runtime.clone();
-                let active_cancel_c = active_cancel.clone();
-                let cancel_flag_cleanup = cancel_flag.clone();
-
-                tokio::spawn(async move {
-                    let sink = Arc::new(JsonLineSink { tx: tx_c.clone() });
-                    let res = execute_goal(
-                        cfg_c,
-                        plat_c,
-                        text,
-                        ProviderChoice::from_str(&provider),
-                        16,
-                        auto_approve,
-                        Some(sock_c),
-                        cancel_flag,
-                        sink,
-                        Some(rt_c),
-                        Some(conversation_key),
-                    )
-                    .await;
-
-                    match res {
-                        Ok((used_provider, used_model, summary)) => {
-                            let _ = tx_c.send(AssistantOut::Done {
-                                summary,
-                                provider: used_provider,
-                                model: used_model,
-                            });
-                            let _ = tx_c.send(AssistantOut::State {
-                                state: "idle".into(),
-                                provider: String::new(),
-                                model: String::new(),
-                                caption: "Ready".into(),
-                            });
-                        }
-                        Err(e) => {
-                            let _ = tx_c.send(AssistantOut::Error {
-                                message: e.to_string(),
-                            });
-                            let _ = tx_c.send(AssistantOut::State {
-                                state: "idle".into(),
-                                provider: String::new(),
-                                model: String::new(),
-                                caption: "Ready".into(),
-                            });
-                        }
-                    }
-
-                    // The turn is over: retire its cancel flag so a later idle
-                    // cancel (e.g. New Chat) cannot report "Cancelled by user".
-                    let mut ac = active_cancel_c.lock().await;
-                    if ac
-                        .as_ref()
-                        .is_some_and(|f| Arc::ptr_eq(f, &cancel_flag_cleanup))
-                    {
-                        *ac = None;
-                    }
-                });
-            }
+        if !hub.dispatch(cmd).await {
+            break;
         }
     }
 
-    runtime.shutdown_all().await;
-    bridge_handle.abort();
-    let _ = std::fs::remove_file(&sock_path);
+    hub.shutdown().await;
     drop(out_tx);
     let _ = tokio::time::timeout(Duration::from_millis(200), writer_handle).await;
     Ok(())
@@ -1144,6 +1651,7 @@ async fn emit_status(
     .into_iter()
     .map(|e| e.name)
     .collect();
+    let ram = RamSnapshot::sample();
 
     let _ = tx.send(AssistantOut::Status {
         screen_recording: perms.screen_recording,
@@ -1153,8 +1661,28 @@ async fn emit_status(
         agy: serde_json::to_value(&agy).unwrap_or(Value::Null),
         opencode: serde_json::to_value(&oc).unwrap_or(Value::Null),
         compat,
+        ram,
     });
     (agy, oc)
+}
+
+async fn acquire_gui_lock_cancellable(
+    gui_lock: &Arc<Mutex<()>>,
+    aborted: &AtomicBool,
+) -> Option<OwnedMutexGuard<()>> {
+    loop {
+        if aborted.load(Ordering::Relaxed) {
+            return None;
+        }
+        tokio::select! {
+            guard = gui_lock.clone().lock_owned() => return Some(guard),
+            _ = async {
+                while !aborted.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+            } => return None,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1210,6 +1738,25 @@ pub async fn execute_goal(
         return Ok(("native".into(), "recipe-cache".into(), summary));
     }
 
+    let owns_runtime = warm_runtime.is_none();
+    let runtime = warm_runtime.unwrap_or_else(WarmRuntime::new);
+    let conversation_key = normalize_session_key(conversation_id.as_deref());
+    // Pure informational questions (no screen/action cues) skip screenshot capture,
+    // AX tokens, GUI lock and vision models: faster and 100% parallelizable.
+    let needs_screen = goal_needs_screen(&goal);
+    let _gui_guard = if needs_screen {
+        sink.on_state("thinking", "desktop", "lock", &format!("Waiting for screen control: {}", goal));
+        let Some(g) = acquire_gui_lock_cancellable(&runtime.gui_lock, &aborted).await else {
+            if owns_runtime {
+                runtime.shutdown_all().await;
+            }
+            return Ok(("user".into(), "paused".into(), "Cancelled by user.".into()));
+        };
+        Some(g)
+    } else {
+        None
+    };
+
     // 2.5 Tier-0.5 Live Accessibility Semantic Grounder (< 50 ms, 0 LLM tokens)
     if let Some(summary) = try_live_ax_reflex(
         &platform,
@@ -1223,15 +1770,14 @@ pub async fn execute_goal(
     .await?
     {
         sink.on_state("acting", "native", "tier05-ax", &summary);
+        runtime
+            .append_compat_turn(&conversation_key, &goal, &summary)
+            .await;
+        if owns_runtime {
+            runtime.shutdown_all().await;
+        }
         return Ok(("native".into(), "tier05-ax".into(), summary));
     }
-
-    let owns_runtime = warm_runtime.is_none();
-    let runtime = warm_runtime.unwrap_or_else(WarmRuntime::new);
-    let conversation_key = normalize_session_key(conversation_id.as_deref());
-    // Pure informational questions (no screen/action cues) skip screenshot capture,
-    // AX tokens and vision models: faster, cheaper and zero wasted image tokens.
-    let needs_screen = goal_needs_screen(&goal);
 
     // 3. Cached or fresh provider probe
     let (agy_probe, oc_probe) = runtime.get_probes(&cfg, false).await;
@@ -1251,15 +1797,9 @@ pub async fn execute_goal(
     if !oc_probe.available_models.is_empty() {
         router.merge_discovered_opencode_models(&oc_probe.available_models, None);
     }
-    if let Some(eng) = runtime.engines.lock().await.get(&ProviderKind::OpenCode) {
-        let (cur_def, acp_models) = eng
-            .discovered_models
-            .lock()
-            .expect("discovered models lock")
-            .clone();
-        if !acp_models.is_empty() || cur_def.is_some() {
-            router.merge_discovered_opencode_models(&acp_models, cur_def.as_deref());
-        }
+    let (cur_def, acp_models) = runtime.any_discovered_models(ProviderKind::OpenCode).await;
+    if !acp_models.is_empty() || cur_def.is_some() {
+        router.merge_discovered_opencode_models(&acp_models, cur_def.as_deref());
     }
     runtime.apply_cached_cooldowns(&mut router).await;
 
@@ -1343,33 +1883,57 @@ pub async fn execute_goal(
             ProviderKind::LocalFallback => "local",
         };
 
-        let engine = match runtime.acquire_engine(sel.slot.provider, &cfg).await {
-            Ok(engine) => engine,
+        // When the single persistent ACP session is already busy on another turn and
+        // this background task is non-GUI text/research, run immediately in parallel
+        // via HTTP compat routes (preserving single-session memory without spawning
+        // duplicate ACP sessions).
+        if !needs_screen && runtime.is_provider_turn_busy(sel.slot.provider).await {
+            if let Some((name, reply)) = try_compat_fallbacks(
+                &cfg,
+                &platform,
+                &runtime,
+                &conversation_key,
+                &goal,
+                &sink,
+                &overlay,
+                &confirm,
+                &audit,
+                &guard,
+                &aborted,
+                needs_screen,
+                &mut compat_endpoints,
+                &mut compat_next,
+                &mut route_errors,
+            )
+            .await
+            {
+                runtime.append_compat_turn(&conversation_key, &goal, &reply).await;
+                sink.on_delta(&reply);
+                if owns_runtime {
+                    runtime.shutdown_all().await;
+                }
+                return Ok(("compat".into(), name, reply));
+            }
+        }
+
+        let (engine, _turn_guard) = match runtime
+            .acquire_worker_engine(sel.slot.provider, &cfg, &aborted)
+            .await
+        {
+            Ok(pair) => pair,
             Err(e) => {
+                if aborted.load(Ordering::Relaxed) {
+                    if owns_runtime {
+                        runtime.shutdown_all().await;
+                    }
+                    return Ok(("user".into(), "paused".into(), "Cancelled by user.".into()));
+                }
                 push_error(
                     &mut route_errors,
                     format!("{} engine failed: {}", prov_name, e),
                 );
                 router.disable_provider(sel.slot.provider);
                 continue;
-            }
-        };
-
-        // Turns on one shared warm process are serialized; stay responsive to cancel.
-        let _turn_guard = {
-            let abort_poll = aborted.clone();
-            tokio::select! {
-                guard = engine.turn_lock.lock() => guard,
-                _ = async {
-                    while !abort_poll.load(Ordering::Relaxed) {
-                        tokio::time::sleep(Duration::from_millis(40)).await;
-                    }
-                } => {
-                    if owns_runtime {
-                        runtime.shutdown_all().await;
-                    }
-                    return Ok(("user".into(), "paused".into(), "Cancelled by user.".into()));
-                }
             }
         };
 
@@ -1559,7 +2123,6 @@ pub async fn execute_goal(
                 aborted.store(true, Ordering::Relaxed);
                 let _ = engine.client.cancel_for(&acp_sid).await;
                 *engine.active_turn.lock().expect("active turn lock") = None;
-                runtime.drop_conversation(&conversation_key).await;
                 if owns_runtime {
                     runtime.shutdown_all().await;
                 }
@@ -1572,7 +2135,6 @@ pub async fn execute_goal(
             } => {
                 let _ = engine.client.cancel_for(&acp_sid).await;
                 *engine.active_turn.lock().expect("active turn lock") = None;
-                runtime.drop_conversation(&conversation_key).await;
                 if owns_runtime {
                     runtime.shutdown_all().await;
                 }
@@ -1596,7 +2158,7 @@ pub async fn execute_goal(
             Ok(val) => {
                 router.record_step_outcome(true);
                 runtime
-                    .mark_turn_complete(&conversation_key, &acp_sid)
+                    .mark_turn_complete(&engine.id, &conversation_key, &acp_sid)
                     .await;
                 let final_text = {
                     let s = active_text.trim().to_string();
@@ -1606,6 +2168,9 @@ pub async fn execute_goal(
                         s
                     }
                 };
+                runtime
+                    .append_compat_turn(&conversation_key, &goal, &final_text)
+                    .await;
                 let _ = audit.log(
                     Some(sel.slot.provider),
                     Some(&sel.slot.model),
@@ -1662,7 +2227,9 @@ pub async fn execute_goal(
                         || lower.contains("invalid"))
                 {
                     // ACP server lost the logical session; next turn starts a fresh one.
-                    runtime.drop_conversation(&conversation_key).await;
+                    runtime
+                        .drop_conversation_on_engine(&engine.id, &conversation_key)
+                        .await;
                 }
                 if is_model_unavailable_error(&err_msg) {
                     sink.on_state(
@@ -2132,5 +2699,105 @@ mod tests {
         assert!(!goal_needs_screen("Tell me a joke"));
         assert!(goal_needs_screen("What's this?"));
         assert!(goal_needs_screen("summarize this"));
+    }
+
+    #[test]
+    fn assistant_in_parses_task_id_and_optional_cancel_target() {
+        let cancel_all: AssistantIn = serde_json::from_str(r#"{"type":"cancel"}"#).unwrap();
+        assert!(matches!(cancel_all, AssistantIn::Cancel { task_id: None }));
+
+        let cancel_one: AssistantIn =
+            serde_json::from_str(r#"{"type":"cancel","task_id":"t-9"}"#).unwrap();
+        assert!(matches!(
+            cancel_one,
+            AssistantIn::Cancel {
+                task_id: Some(ref id)
+            } if id == "t-9"
+        ));
+
+        let prompt: AssistantIn =
+            serde_json::from_str(r#"{"type":"prompt","task_id":"t-1","text":"hi"}"#).unwrap();
+        assert!(matches!(
+            prompt,
+            AssistantIn::Prompt {
+                task_id: Some(ref id),
+                ..
+            } if id == "t-1"
+        ));
+    }
+
+    #[tokio::test]
+    async fn task_governor_admits_concurrent_tasks_and_cancels_selectively() {
+        let gov = TaskGovernor::new();
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let c1 = Arc::new(AtomicBool::new(false));
+        let c2 = Arc::new(AtomicBool::new(false));
+
+        let p1 = gov.acquire_slot("t-1", false, &c1, &tx).await;
+        let p2 = gov.acquire_slot("t-2", false, &c2, &tx).await;
+        assert!(p1.is_some());
+        assert!(p2.is_some());
+
+        let cancelled = gov.cancel_task(Some("t-1")).await;
+        assert_eq!(cancelled, vec!["t-1".to_string()]);
+        assert!(c1.load(Ordering::Relaxed));
+        assert!(!c2.load(Ordering::Relaxed));
+
+        drop(p1);
+        drop(p2);
+    }
+
+    #[tokio::test]
+    async fn single_session_runtime_never_exceeds_one_engine_per_provider() {
+        let rt = WarmRuntime::new();
+        assert!(!rt.is_provider_turn_busy(ProviderKind::OpenCode).await);
+        assert!(!rt.is_provider_turn_busy(ProviderKind::Agy).await);
+        rt.append_compat_turn("main", "open safari", "Opened Safari.")
+            .await;
+        let hist = rt.format_compat_history("main").await;
+        assert!(hist.contains("open safari"));
+        assert!(hist.contains("Opened Safari."));
+    }
+
+    #[tokio::test]
+    async fn tcp_ui_bridge_roundtrips_overlay_and_confirm() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let confirms = Arc::new(PendingConfirms::new());
+        let (endpoint, handle) = spawn_tcp_ui_bridge(tx, confirms.clone()).await.unwrap();
+        assert!(endpoint.to_string_lossy().starts_with("tcp:127.0.0.1:"));
+
+        let overlay = SocketOverlay::new(endpoint.clone());
+        overlay.show_click_ripple(Point { x: 42.0, y: 84.0 }, "Click");
+
+        let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match ev {
+            AssistantOut::OverlayClick { x, y, label } => {
+                assert_eq!(x, 42.0);
+                assert_eq!(y, 84.0);
+                assert_eq!(label, "Click");
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+
+        let confirm = SocketConfirm::new(endpoint, false);
+        let confirm_fut = tokio::spawn(async move { confirm.confirm("Run test?").await });
+
+        let req_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        match req_ev {
+            AssistantOut::ConfirmRequest { id, reason, .. } => {
+                assert_eq!(reason, "Run test?");
+                confirms.resolve(&id, true);
+            }
+            other => panic!("unexpected event: {:?}", other),
+        }
+
+        assert!(confirm_fut.await.unwrap());
+        handle.abort();
     }
 }

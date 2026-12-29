@@ -4,7 +4,6 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgyQuotaSummary {
@@ -62,7 +61,7 @@ pub fn parse_agy_quota(usage: &Value) -> Option<AgyQuotaSummary> {
 }
 
 pub async fn probe_agy(binary: &str) -> AgyProbe {
-    let ver_out = Command::new(binary)
+    let ver_out = crate::provider_command(binary)
         .arg("--version")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -85,7 +84,7 @@ pub async fn probe_agy(binary: &str) -> AgyProbe {
         None
     };
 
-    let usage_out = Command::new(binary)
+    let usage_out = crate::provider_command(binary)
         .args(["usage", "--json"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -135,7 +134,7 @@ pub async fn run_agy_print_json(
     image_base64: Option<(&str, &str)>,
     sandbox: bool,
 ) -> Result<Vec<Value>> {
-    let mut cmd = Command::new(binary);
+    let mut cmd = crate::provider_command(binary);
     cmd.args([
         "-p",
         "--input-format",

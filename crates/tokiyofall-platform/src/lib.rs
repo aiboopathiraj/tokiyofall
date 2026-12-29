@@ -3,6 +3,11 @@ pub mod mock;
 #[cfg(target_os = "macos")]
 pub mod macos;
 
+#[cfg(target_os = "windows")]
+pub mod windows;
+
+pub mod windows_support;
+
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -71,7 +76,11 @@ pub fn default_platform() -> Arc<dyn PlatformBackend> {
     {
         Arc::new(macos::MacPlatform::new())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        Arc::new(windows::WindowsPlatform::new())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         Arc::new(mock::MockPlatform::default())
     }

@@ -2,6 +2,7 @@ import AppKit
 import ApplicationServices
 import AVFoundation
 import Carbon
+import CoreAudio
 import Foundation
 import Speech
 import WebKit
@@ -168,7 +169,6 @@ private struct EndpointDecision {
 }
 
 private struct CapturedAudioChunk {
-    let pcmBuffer: AVAudioPCMBuffer?
     let monoSamples: [Float]
     let sampleRate: Double
     let rms: Float
@@ -224,9 +224,10 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
     private var draftText = ""
     private var voiceReplyEnabled = true
     private var selectedProvider = "auto"
-    private var isExecuting = false {
-        didSet { withFlags { $0.executing = isExecuting } }
-    }
+    private var activeTasks: [String: String] = [:]
+    private var taskSeq: UInt64 = 0
+    private var isExecuting: Bool { !activeTasks.isEmpty }
+    private var lastRamSummary = ""
     private let synthesizer = AVSpeechSynthesizer()
     private var audioConfigObserver: NSObjectProtocol?
     private var micPermissionDenied = false
@@ -254,6 +255,12 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
     private let endpointStandaloneCommands: Set<String> = [
         "stop", "cancel", "abort", "mute", "unmute", "pause", "play", "resume",
         "continue", "yes", "no", "nevermind", "quiet", "screenshot", "refresh"
+    ]
+    // Short ambiguous tokens Apple Speech frequently hallucinates on faint mic hiss;
+    // require true vocal SNR or active follow-up before dispatching them.
+    private let ambiguousNoiseTokens: Set<String> = [
+        "no", "yes", "yeah", "yep", "ok", "okay", "you", "oh", "uh", "um",
+        "hmm", "mhm", "play", "continue", "pause", "mute", "refresh"
     ]
     private let endpointPhrasalParticles: Set<String> = [
         "in", "out", "on", "off", "up", "down", "back", "over", "away", "around"
@@ -313,22 +320,23 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
 
     private var speechRecognizer: SFSpeechRecognizer? = TokiyoFallController.pickBestSpeechRecognizer()
     private var audioEngine: AVAudioEngine?
-    private let speechFormat16k = AVAudioFormat(
-        commonFormat: .pcmFormatInt16,
-        sampleRate: 16000,
+    private var speechFloatFormat: AVAudioFormat = AVAudioFormat(
+        commonFormat: .pcmFormatFloat32,
+        sampleRate: 44100,
         channels: 1,
-        interleaved: true
+        interleaved: false
     )!
     private let audioQueue = DispatchQueue(label: "com.tokiyofall.audio-vad")
     private let flagsLock = NSLock()
     private var flags = VoiceRuntimeFlags()
 
-    // audioQueue-owned capture state
-    private let maxPreRollBuffers = 14       // ~0.70-1.4s of immutable pre-onset audio
+    // audioQueue-owned capture & real-time AGC state
+    private let maxPreRollBuffers = 15       // ~0.9-1.5s of immutable pre-onset audio
     private let maxSegmentBuffers = 1500     // kept for fallback replay / WAV export
     private var preRollBuffers: [CapturedAudioChunk] = []
     private var segmentBuffers: [CapturedAudioChunk] = []
-    private var noiseFloor: Float = 0.005
+    private var noiseFloor: Float = 0.0012
+    private var agcGain: Float = 4.0
     private var onsetStreak: Int = 0
     private var segmentActive = false
     private var segmentPeakRms: Float = 0
@@ -337,14 +345,18 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
     private var lastSpeechAt = Date.distantPast
     private var lastTokenUpdateAt = Date.distantPast
     private var segmentStartedAt = Date.distantPast
+    private var asrSessionStartedAt = Date.distantPast
     private var currentRequest: SFSpeechAudioBufferRecognitionRequest?
     private var lastMicLevelSent = Date.distantPast
+    private var segmentVoicedChunks = 0
+    private var pendingTtsSummary: String?
 
     // main-thread ownership recognition / finalization state
     private var currentTask: SFSpeechRecognitionTask?
     private var currentRecognizer: SFSpeechRecognizer?
     private var currentAttemptId: UInt64 = 0
     private var currentTranscript = ""
+    private var carriedTranscript = ""
     private var segmentSeq: UInt64 = 0
     private var segmentFinalizing = false
     private var segmentFinalizeStartedAt = Date.distantPast
@@ -353,6 +365,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
     private var segmentRetryScheduled = false
     private var segmentRetryTimer: Timer?
     private var segmentLastAttemptOnDevice = false
+    private var preferCloudNext = true
     private var consecutiveSegmentFailures = 0
     private var vadMonitorTimer: Timer?
     private var engineWatchdogTimer: Timer?
@@ -363,6 +376,11 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
     private var followUpUntil = Date.distantPast
     private var manualPushToTalkActive = false
     private var voiceDebugLogURL: URL?
+
+    private func nextTaskId() -> String {
+        taskSeq &+= 1
+        return "task-\(taskSeq)"
+    }
 
     private func withFlags<T>(_ body: (inout VoiceRuntimeFlags) -> T) -> T {
         flagsLock.lock()
@@ -384,9 +402,13 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
     }
 
     private func restoreIdleCaptionIfIdle() {
-        let capturing = withFlags { $0.captureActive }
-        if !isExecuting && !capturing && currentTask == nil {
+        let capturing = withFlags { $0.captureActive || $0.finalizeInProgress }
+        if !isExecuting && !capturing && (currentTask == nil || currentTranscript.isEmpty) {
             resetIdleStatusCaption()
+        }
+        if voiceReplyEnabled, !capturing, let pending = pendingTtsSummary, !pending.isEmpty {
+            pendingTtsSummary = nil
+            speakReply(pending)
         }
     }
 
@@ -942,7 +964,8 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         proc.terminationHandler = { [weak self] p in
             DispatchQueue.main.async {
                 guard let self, self.coreProc === p else { return }
-                self.isExecuting = false
+                self.activeTasks.removeAll()
+                self.withFlags { $0.executing = false }
                 self.updateMenuBarTitle(badge: "✦")
                 self.updateMiniPill(state: "idle", caption: "Core stopped")
                 self.emitToJS([
@@ -985,15 +1008,41 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         fh.write(Data([0x0A]))
     }
 
+    private func syncExecutionIndicators(fallbackState: String, caption: String) {
+        withFlags { $0.executing = isExecuting }
+        if activeTasks.count > 1 {
+            updateMenuBarTitle(badge: "⚡\(activeTasks.count)")
+            updateMiniPill(state: "thinking", caption: "\(activeTasks.count) running · \(caption)")
+        } else if isExecuting {
+            updateMenuBarTitle(badge: "⚡")
+            updateMiniPill(state: fallbackState, caption: caption)
+        } else {
+            updateMenuBarTitle(badge: "✦")
+            updateMiniPill(state: fallbackState, caption: caption)
+        }
+    }
+
     private func handleCoreEvent(_ json: [String: Any]) {
         let type = json["type"] as? String ?? ""
         switch type {
+        case "ram_status":
+            let avail = (json["available_mb"] as? NSNumber)?.intValue ?? 0
+            let maxT = (json["max_concurrent_tasks"] as? NSNumber)?.intValue ?? 1
+            let act = (json["active_tasks"] as? NSNumber)?.intValue ?? activeTasks.count
+            lastRamSummary = "\(avail / 1024).\(abs((avail % 1024) * 10 / 1024)) GB · \(act)/\(maxT)"
+            emitToJS(json)
         case "state":
+            let tid = json["task_id"] as? String ?? ""
             let st = json["state"] as? String ?? "idle"
             let cap = json["caption"] as? String ?? "Ready"
-            isExecuting = (st == "thinking" || st == "acting")
-            updateMenuBarTitle(badge: isExecuting ? "⚡" : "✦")
-            updateMiniPill(state: st, caption: cap)
+            if !tid.isEmpty {
+                if st == "queued" || st == "thinking" || st == "acting" {
+                    activeTasks[tid] = cap
+                } else {
+                    activeTasks.removeValue(forKey: tid)
+                }
+            }
+            syncExecutionIndicators(fallbackState: st, caption: cap)
             emitToJS(json)
         case "overlay_highlight":
             if let r = json["rect"] as? [String: Any] {
@@ -1013,10 +1062,16 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             let label = json["label"] as? String ?? ""
             overlayView.addRipple(cgPoint: CGPoint(x: x, y: y), label: label)
         case "done":
-            isExecuting = false
+            if let tid = json["task_id"] as? String, !tid.isEmpty {
+                activeTasks.removeValue(forKey: tid)
+            } else {
+                activeTasks.removeAll()
+            }
             followUpUntil = Date().addingTimeInterval(10.0)
-            updateMenuBarTitle(badge: "✦")
-            updateMiniPill(state: "idle", caption: "Ready · Follow-up active")
+            syncExecutionIndicators(
+                fallbackState: isExecuting ? "thinking" : "idle",
+                caption: isExecuting ? "Background task active" : "Ready · Follow-up active"
+            )
             emitToJS(json)
             if voiceReplyEnabled, let summary = json["summary"] as? String, !summary.isEmpty {
                 speakReply(summary)
@@ -1027,8 +1082,15 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             let source = json["source"] as? String ?? ""
             handleTranscribedEvent(id: id, text: text, source: source)
         case "error":
-            isExecuting = false
-            updateMiniPill(state: "idle", caption: "Ready")
+            if let tid = json["task_id"] as? String, !tid.isEmpty {
+                activeTasks.removeValue(forKey: tid)
+            } else {
+                activeTasks.removeAll()
+            }
+            syncExecutionIndicators(
+                fallbackState: isExecuting ? "thinking" : "idle",
+                caption: isExecuting ? "Background task active" : "Ready"
+            )
             emitToJS(json)
         default:
             emitToJS(json)
@@ -1056,10 +1118,11 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
     private func speakReply(_ text: String) {
         let trimmed = String(text.prefix(240))
         guard !trimmed.isEmpty else { return }
-        // Finalize any in-flight user phrase before the speaker starts, so the
-        // spoken reply can never be captured as user speech.
-        if !segmentFinalizing && (currentTask != nil || withFlags({ $0.captureActive })) {
-            finishSpeechSegment()
+        // Never chop off an active user speech segment mid-sentence to speak an old reply;
+        // defer TTS until the user finishes speaking.
+        if segmentFinalizing || withFlags({ $0.captureActive || $0.finalizeInProgress }) {
+            pendingTtsSummary = trimmed
+            return
         }
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
@@ -1081,9 +1144,10 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         case "prompt":
             let text = body["text"] as? String ?? ""
             let provider = body["provider"] as? String ?? "auto"
+            let taskId = body["task_id"] as? String
             selectedProvider = provider
             clearDraftAndStopSegment()
-            dispatchPromptToCore(text: text, provider: provider)
+            dispatchPromptToCore(text: text, provider: provider, taskId: taskId)
         case "updateDraft":
             draftText = body["text"] as? String ?? ""
         case "setAutoSend":
@@ -1092,9 +1156,9 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         case "setProvider":
             selectedProvider = body["provider"] as? String ?? "auto"
         case "cancel":
-            cancelActiveExecution()
+            cancelExecution(taskId: body["task_id"] as? String)
         case "newChat":
-            cancelActiveExecution()
+            cancelExecution(taskId: nil)
             draftText = ""
             emitToJS(["type": "transcript_draft", "text": ""])
             followUpUntil = Date.distantPast
@@ -1135,19 +1199,25 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         sendToCore(["type": "end_session", "session_id": previous])
     }
 
-    private func dispatchPromptToCore(text: String, provider: String) {
+    private func dispatchPromptToCore(text: String, provider: String, taskId: String? = nil) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        pendingTtsSummary = nil
         if isStopPhrase(trimmed) {
-            cancelActiveExecution()
-            emitToJS(["type": "done", "summary": "Stopped.", "provider": "native", "model": "voice"])
+            cancelExecution(taskId: nil)
+            emitToJS(["type": "done", "summary": "Stopped all tasks.", "provider": "native", "model": "voice"])
             return
         }
-        isExecuting = true
+        let tid = (taskId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+            ? taskId!.trimmingCharacters(in: .whitespacesAndNewlines)
+            : nextTaskId()
+        activeTasks[tid] = "Starting…"
+        syncExecutionIndicators(fallbackState: "thinking", caption: trimmed)
         let session = conversationId
         yieldFocusToTargetApp { [weak self] in
             self?.sendToCore([
                 "type": "prompt",
+                "task_id": tid,
                 "text": trimmed,
                 "provider": provider,
                 "auto_approve": false,
@@ -1156,11 +1226,21 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         }
     }
 
-    private func cancelActiveExecution() {
+    private func cancelExecution(taskId: String?) {
+        if let tid = taskId?.trimmingCharacters(in: .whitespacesAndNewlines), !tid.isEmpty {
+            activeTasks.removeValue(forKey: tid)
+            syncExecutionIndicators(
+                fallbackState: isExecuting ? "thinking" : "idle",
+                caption: isExecuting ? "Background task active" : "Ready"
+            )
+            sendToCore(["type": "cancel", "task_id": tid])
+            return
+        }
         if synthesizer.isSpeaking {
             synthesizer.stopSpeaking(at: .immediate)
         }
-        isExecuting = false
+        activeTasks.removeAll()
+        syncExecutionIndicators(fallbackState: "idle", caption: "Ready")
         sendToCore(["type": "cancel"])
     }
 
@@ -1183,6 +1263,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         currentTask = nil
         currentRecognizer = nil
         currentTranscript = ""
+        carriedTranscript = ""
         withFlags { f in
             f.captureActive = false
             f.segmentHadAudio = false
@@ -1191,6 +1272,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             guard let self else { return }
             self.segmentActive = false
             self.pendingOnsetAwaitingFinalize = false
+            self.segmentVoicedChunks = 0
             self.segmentBuffers.removeAll()
             self.preRollBuffers.removeAll()
             self.onsetStreak = 0
@@ -1199,7 +1281,30 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         }
     }
 
-    // MARK: Continuous Jarvis Audio Engine (Pre-Roll VAD + Semantic Endpointing)
+    // MARK: Continuous Jarvis Audio Engine (Always-Warm Native Apple Speech + Smooth 16kHz AGC)
+
+    private func defaultInputDeviceName() -> String {
+        var devId = AudioDeviceID(0)
+        var propSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: 0
+        )
+        let st1 = AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &propSize, &devId)
+        guard st1 == noErr, devId != 0 else { return "Unknown" }
+
+        var nameRef: Unmanaged<CFString>?
+        var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var nameAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceNameCFString,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: 0
+        )
+        let st2 = AudioObjectGetPropertyData(devId, &nameAddr, 0, nil, &nameSize, &nameRef)
+        guard st2 == noErr, let cf = nameRef?.takeUnretainedValue() else { return "Device-\(devId)" }
+        return cf as String
+    }
 
     private func setVoiceMode(_ mode: VoiceMode) {
         voiceMode = mode
@@ -1207,8 +1312,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         emitToJS(["type": "voice_mode", "mode": mode.rawValue])
         if mode == .manual {
             stopContinuousAudioEngine()
-            updateMenuBarTitle(badge: "✦")
-            updateMiniPill(state: "idle", caption: "Manual voice")
+            syncExecutionIndicators(fallbackState: isExecuting ? "thinking" : "idle", caption: "Manual voice")
             emitToJS(["type": "state", "state": "idle", "provider": "", "model": "", "caption": "Manual voice · Press ⌥⇧Space to talk"])
         } else {
             ensureVoicePermissionsAndStart()
@@ -1217,20 +1321,27 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
     }
 
     private func triggerManualListenNow() {
-        let arm = Date().addingTimeInterval(12.0)
+        let arm = Date().addingTimeInterval(15.0)
         followUpUntil = arm
         manualPushToTalkActive = true
         withFlags { $0.manualArmedUntil = arm }
 
         if audioEngine == nil {
             ensureVoicePermissionsAndStart()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self, self.audioEngine != nil else { return }
+                self.audioQueue.async { [weak self] in
+                    guard let self, !self.segmentActive else { return }
+                    self.activateSegmentFromManualOnAudioQueue()
+                }
+            }
             return
         }
         NSSound(named: NSSound.Name("Tink"))?.play()
         audioQueue.async { [weak self] in
             guard let self else { return }
             if !self.segmentActive {
-                self.beginSpeechSegmentOnAudioQueue()
+                self.activateSegmentFromManualOnAudioQueue()
             } else {
                 DispatchQueue.main.async {
                     self.finishSpeechSegment()
@@ -1330,8 +1441,17 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         }
 
         audioEngine = engine
+        if let floatFmt = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: hwFormat.sampleRate,
+            channels: 1,
+            interleaved: false
+        ) {
+            speechFloatFormat = floatFmt
+        }
         withFlags { $0.engineRunning = true }
-        debugLog("audio_engine_started sr=\(hwFormat.sampleRate) ch=\(hwFormat.channelCount) sfsAvail=\(recAvailable)")
+        let micName = defaultInputDeviceName()
+        debugLog("audio_engine_started mic=\"\(micName)\" sr=\(hwFormat.sampleRate) ch=\(hwFormat.channelCount) sfsAvail=\(recAvailable)")
         updateMenuBarTitle(badge: "✦")
         resetIdleStatusCaption()
 
@@ -1394,8 +1514,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
     }
 
     private func handleIncomingAudioBuffer(_ rawBuffer: AVAudioPCMBuffer) {
-        // Deep-copy audio synchronously inside the tap callback before CoreAudio
-        // can reuse or overwrite the backing AudioBufferList memory.
+        // Deep-copy, DC-remove, and pick strongest channel synchronously inside CoreAudio tap.
         let chunk = captureAudioChunk(rawBuffer)
         let rms = chunk.rms
 
@@ -1404,8 +1523,10 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
 
             if !self.loggedFirstAudioSample {
                 self.loggedFirstAudioSample = true
+                // Bootstrap true DC-free idle floor conservatively instead of freezing at 0.005
+                self.noiseFloor = min(0.006, max(0.00025, rms))
                 self.debugLog(
-                    "first_audio_sample rms=\(String(format: "%.5f", rms)) ch0=\(String(format: "%.5f", chunk.ch0Rms)) ch1=\(String(format: "%.5f", chunk.ch1Rms)) frames=\(chunk.monoSamples.count) sr=\(chunk.sampleRate)"
+                    "first_audio_sample rms=\(String(format: "%.5f", rms)) ch0=\(String(format: "%.5f", chunk.ch0Rms)) ch1=\(String(format: "%.5f", chunk.ch1Rms)) floor=\(String(format: "%.5f", self.noiseFloor)) frames=\(chunk.monoSamples.count) sr=\(chunk.sampleRate)"
                 )
             }
 
@@ -1415,15 +1536,22 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
                 return f.ttsActive || now < f.ttsSuppressUntil
             } || self.synthesizer.isSpeaking
 
-            let clampedFloor = min(0.010, max(0.0025, self.noiseFloor))
+            let clampedFloor = min(0.010, max(0.00025, self.noiseFloor))
             let onsetThreshold: Float = ttsActive
-                ? max(0.055, clampedFloor * 4.5)
-                : max(0.0105, clampedFloor * 2.2)
-            let sustainThreshold: Float = max(0.0080, clampedFloor * 1.65)
+                ? max(0.045, clampedFloor * 5.0)
+                : max(0.0018, clampedFloor * 2.15)
+            let sustainThreshold: Float = max(0.0013, clampedFloor * 1.65)
 
-            // Stream subtle visual pulse above room floor even when idle so Orb shows live voice.
-            let aboveFloor = max(0, rms - clampedFloor * 1.25)
-            let normLevel = min(1.0, aboveFloor * 22.0)
+            // Gentle lookahead-capped gain ONLY on real speech (never alias or clip vowels).
+            if !ttsActive && rms >= sustainThreshold {
+                let targetGain = min(8.0, 0.16 / max(rms, 0.0012))
+                self.agcGain = max(1.0, self.agcGain * 0.65 + targetGain * 0.35)
+            } else if !self.segmentActive {
+                self.agcGain = max(1.0, min(3.0, self.agcGain * 0.85 + 1.2 * 0.15))
+            }
+
+            let aboveFloor = max(0, rms - clampedFloor * 1.15)
+            let normLevel = min(1.0, aboveFloor / max(clampedFloor * 4.0, 0.004))
             if now.timeIntervalSince(self.lastMicLevelSent) >= 0.06 {
                 self.lastMicLevelSent = now
                 DispatchQueue.main.async {
@@ -1432,22 +1560,53 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             }
 
             if !ttsActive {
-                self.preRollBuffers.append(chunk)
-                if self.preRollBuffers.count > self.maxPreRollBuffers {
-                    self.preRollBuffers.removeFirst(self.preRollBuffers.count - self.maxPreRollBuffers)
+                if !self.segmentActive {
+                    self.preRollBuffers.append(chunk)
+                    if self.preRollBuffers.count > self.maxPreRollBuffers {
+                        self.preRollBuffers.removeFirst(self.preRollBuffers.count - self.maxPreRollBuffers)
+                    }
+                } else if let req = self.currentRequest,
+                          let buf = self.buildSpeechFloatBuffer(chunk.monoSamples, sampleRate: chunk.sampleRate, gain: self.agcGain) {
+                    req.append(buf)
                 }
+            }
+
+            // If finalization grace (0.35s) is in flight and the user resumes speaking,
+            // stitch seamlessly instead of cutting them off mid-breath!
+            if !self.segmentActive && self.withFlags({ $0.finalizeInProgress }) && !ttsActive && rms >= sustainThreshold {
+                self.segmentActive = true
+                self.lastSpeechAt = now
+                self.segmentVoicedChunks += 1
+                self.segmentBuffers.append(chunk)
+                self.withFlags { f in
+                    f.finalizeInProgress = false
+                    f.captureActive = true
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.segmentFinalizing = false
+                    self.finalizeFallbackTimer?.invalidate()
+                    self.finalizeFallbackTimer = nil
+                    self.debugLog("resumed_during_finalize rms=\(String(format: "%.5f", rms))")
+                    if self.currentTask == nil, let rec = self.speechRecognizer, rec.isAvailable {
+                        self.replayBufferedSegment(recognizer: rec, forceOnDevice: rec.supportsOnDeviceRecognition && !self.preferCloudNext, preserveTranscript: true)
+                    }
+                }
+                return
             }
 
             if !self.segmentActive {
                 if rms < onsetThreshold {
-                    if !ttsActive {
-                        let nextFloor = self.noiseFloor * 0.96 + rms * 0.04
-                        self.noiseFloor = min(0.010, max(0.0025, nextFloor))
+                    if !ttsActive && rms < max(0.0025, clampedFloor * 1.4) {
+                        let nextFloor = rms < self.noiseFloor
+                            ? (self.noiseFloor * 0.88 + rms * 0.12)
+                            : (self.noiseFloor * 0.985 + rms * 0.015)
+                        self.noiseFloor = min(0.010, max(0.00025, nextFloor))
                     }
                     self.onsetStreak = 0
                 } else {
                     self.onsetStreak += 1
-                    let needed = ttsActive ? 4 : 2
+                    let needed = ttsActive ? 4 : (rms >= max(0.0022, clampedFloor * 2.4) ? 1 : 2)
                     if self.onsetStreak >= needed {
                         self.onsetStreak = 0
                         if ttsActive {
@@ -1458,15 +1617,12 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
                                 }
                             }
                         }
-                        self.debugLog("voice_onset rms=\(String(format: "%.4f", rms)) ch0=\(String(format: "%.4f", chunk.ch0Rms)) ch1=\(String(format: "%.4f", chunk.ch1Rms)) thresh=\(String(format: "%.4f", onsetThreshold))")
+                        self.debugLog("voice_onset rms=\(String(format: "%.5f", rms)) floor=\(String(format: "%.5f", clampedFloor)) gain=\(String(format: "%.1f", self.agcGain)) ch0=\(String(format: "%.5f", chunk.ch0Rms)) ch1=\(String(format: "%.5f", chunk.ch1Rms))")
                         self.segmentPeakRms = rms
                         self.beginSpeechSegmentOnAudioQueue()
                     }
                 }
             } else {
-                if let buf = chunk.pcmBuffer {
-                    self.currentRequest?.append(buf)
-                }
                 self.segmentBuffers.append(chunk)
                 if self.segmentBuffers.count > self.maxSegmentBuffers {
                     self.segmentBuffers.removeFirst(self.segmentBuffers.count - self.maxSegmentBuffers)
@@ -1476,14 +1632,42 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
                 }
                 if rms >= sustainThreshold {
                     self.lastSpeechAt = now
+                    self.segmentVoicedChunks += 1
                     self.withFlags { $0.segmentHadAudio = true }
                 }
             }
         }
     }
 
+    private func activateSegmentFromManualOnAudioQueue() {
+        segmentPeakRms = preRollBuffers.reduce(0) { max($0, $1.rms) }
+        beginSpeechSegmentOnAudioQueue()
+    }
+
+    private func activateSegmentFromAsrOnAudioQueue(now: Date) {
+        if !segmentActive {
+            segmentActive = true
+            segmentStartedAt = now
+            lastSpeechAt = now
+            lastTokenUpdateAt = now
+            let preRoll = preRollBuffers
+            preRollBuffers.removeAll()
+            segmentBuffers = preRoll
+            segmentPeakRms = max(segmentPeakRms, preRoll.reduce(0) { max($0, $1.rms) })
+            withFlags { f in
+                f.captureActive = true
+                f.segmentHadAudio = true
+                f.finalizeInProgress = false
+            }
+        } else {
+            lastTokenUpdateAt = now
+            lastSpeechAt = now
+        }
+    }
+
     private func beginSpeechSegmentOnAudioQueue() {
         segmentActive = true
+        segmentVoicedChunks = 1
         let now = Date()
         lastSpeechAt = now
         lastTokenUpdateAt = now
@@ -1492,32 +1676,35 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         let preRoll = preRollBuffers
         preRollBuffers.removeAll()
         segmentBuffers = preRoll
+        segmentPeakRms = max(segmentPeakRms, preRoll.reduce(0) { max($0, $1.rms) })
 
         let recognizer = speechRecognizer
         let canStreamApple = (recognizer?.isAvailable ?? false)
-        _ = withFlags { f -> Bool in
+        withFlags { f in
             f.captureActive = true
             f.segmentHadAudio = true
             f.finalizeInProgress = false
-            return f.preferOnDevice
         }
 
         if canStreamApple, let rec = recognizer {
-            let req = makeRecognitionRequest(forceOnDevice: false)
-            for chunk in preRoll {
-                if let buf = chunk.pcmBuffer {
+            let useOnDevice = rec.supportsOnDeviceRecognition && !preferCloudNext
+            let req = makeRecognitionRequest(forceOnDevice: useOnDevice)
+            // Feed tight 0.5s pre-roll so syllable 0 is present without priming silence hiss timeouts.
+            for chunk in preRoll.suffix(5) {
+                if let buf = buildSpeechFloatBuffer(chunk.monoSamples, sampleRate: chunk.sampleRate, gain: min(4.0, agcGain)) {
                     req.append(buf)
                 }
             }
             currentRequest = req
             DispatchQueue.main.async { [weak self] in
-                self?.segmentRetryCount = 0
-                self?.segmentLastAttemptOnDevice = false
-                self?.attachRecognitionTask(req: req, recognizer: rec)
+                guard let self else { return }
+                self.carriedTranscript = ""
+                self.segmentRetryCount = 0
+                self.segmentLastAttemptOnDevice = useOnDevice
+                self.asrSessionStartedAt = Date()
+                self.attachRecognitionTask(req: req, recognizer: rec, preserveTranscript: false)
             }
         } else {
-            // Even if macOS Apple Dictation is unavailable, still capture audio
-            // visually ("Listening…") and transcribe cleanly via Whisper at endpoint!
             currentRequest = nil
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -1525,6 +1712,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
                 self.currentTask?.cancel()
                 self.currentTask = nil
                 self.currentTranscript = ""
+                self.carriedTranscript = ""
                 self.segmentSeq &+= 1
                 self.updateMiniPill(state: "listening", caption: "Listening…")
                 self.emitToJS(["type": "state", "state": "listening", "provider": "", "model": "", "caption": "Listening…"])
@@ -1544,7 +1732,11 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         return req
     }
 
-    private func attachRecognitionTask(req: SFSpeechAudioBufferRecognitionRequest, recognizer: SFSpeechRecognizer) {
+    private func attachRecognitionTask(
+        req: SFSpeechAudioBufferRecognitionRequest,
+        recognizer: SFSpeechRecognizer,
+        preserveTranscript: Bool = false
+    ) {
         finalizeFallbackTimer?.invalidate()
         segmentRetryTimer?.invalidate()
         segmentRetryScheduled = false
@@ -1552,13 +1744,18 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         currentTask?.cancel()
         currentTask = nil
         currentRecognizer = recognizer
-        currentTranscript = ""
+        if !preserveTranscript {
+            currentTranscript = ""
+            carriedTranscript = ""
+        }
         segmentSeq &+= 1
         currentAttemptId &+= 1
         let mySeq = segmentSeq
 
-        updateMiniPill(state: "listening", caption: "Listening…")
-        emitToJS(["type": "state", "state": "listening", "provider": "", "model": "", "caption": "Listening…"])
+        if !preserveTranscript {
+            updateMiniPill(state: "listening", caption: "Listening…")
+            emitToJS(["type": "state", "state": "listening", "provider": "", "model": "", "caption": "Listening…"])
+        }
 
         currentTask = recognizer.recognitionTask(with: req) { [weak self] result, error in
             guard let self else { return }
@@ -1566,60 +1763,125 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
                 guard mySeq == self.segmentSeq else { return }
                 if let res = result {
                     self.consecutiveSegmentFailures = 0
-                    let text = res.bestTranscription.formattedString
-                    if text != self.currentTranscript {
-                        if self.currentTranscript.isEmpty && !text.isEmpty {
-                            self.debugLog("asr_first_partial=\"\(text)\"")
+                    let segText = res.bestTranscription.formattedString
+                    let fullText = self.joinDraft(self.carriedTranscript, segText)
+                    if fullText != self.currentTranscript {
+                        if self.currentTranscript.isEmpty && !fullText.isEmpty {
+                            self.debugLog("asr_first_partial=\"\(fullText)\"")
                         }
-                        self.currentTranscript = text
+                        self.currentTranscript = fullText
+                        let now = Date()
                         self.audioQueue.async {
-                            self.lastTokenUpdateAt = Date()
-                            self.lastSpeechAt = Date()
+                            self.activateSegmentFromAsrOnAudioQueue(now: now)
                         }
-                        let preview = self.combinedDraftPreview(segment: text)
-                        let decision = self.analyzeEndpoint(text)
+                        let preview = self.combinedDraftPreview(segment: fullText)
+                        let decision = self.analyzeEndpoint(fullText)
                         self.updateMiniPill(state: "listening", caption: preview)
                         self.emitToJS([
                             "type": "transcript_partial",
                             "text": preview,
-                            "segment": text,
+                            "segment": fullText,
                             "endpoint": decision.kind
                         ])
                     }
                     if res.isFinal {
-                        self.commitCompletedSegment(seq: mySeq)
+                        if self.segmentFinalizing {
+                            self.commitCompletedSegment(seq: mySeq)
+                        } else {
+                            self.audioQueue.async { [weak self] in
+                                guard let self else { return }
+                                let stillTalking = self.segmentActive
+                                    && Date().timeIntervalSince(self.lastSpeechAt) < 1.25
+                                DispatchQueue.main.async {
+                                    guard mySeq == self.segmentSeq else { return }
+                                    if stillTalking {
+                                        if self.segmentRetryCount < 2 {
+                                            self.segmentRetryCount += 1
+                                            self.carriedTranscript = self.currentTranscript
+                                            let useOnDevice = recognizer.supportsOnDeviceRecognition && !self.preferCloudNext
+                                            self.replayBufferedSegment(
+                                                recognizer: recognizer,
+                                                forceOnDevice: useOnDevice,
+                                                preserveTranscript: true
+                                            )
+                                        } else {
+                                            // Keep recording `segmentBuffers` passively until silence settles!
+                                            self.currentTask?.cancel()
+                                            self.currentTask = nil
+                                            self.audioQueue.async { [weak self] in
+                                                self?.currentRequest?.endAudio()
+                                                self?.currentRequest = nil
+                                            }
+                                        }
+                                    } else {
+                                        self.commitCompletedSegment(seq: mySeq)
+                                    }
+                                }
+                            }
+                        }
                     }
                 } else if let err = error {
-                    self.debugLog("asr_error onDevice=\(self.segmentLastAttemptOnDevice) textEmpty=\(self.currentTranscript.isEmpty) err=\(err.localizedDescription)")
-                    if self.currentTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        let hadAudio = self.withFlags { $0.segmentHadAudio }
-                        if hadAudio && self.segmentRetryCount == 0 && !self.segmentActive {
+                    let curTrimmed = self.currentTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let captureActive = self.withFlags { $0.captureActive }
+                    self.debugLog("asr_error onDevice=\(self.segmentLastAttemptOnDevice) captureActive=\(captureActive) textEmpty=\(curTrimmed.isEmpty) err=\(err.localizedDescription)")
+                    // Always alternate on-device vs cloud Siri backend on error instead of getting stuck
+                    self.preferCloudNext = self.segmentLastAttemptOnDevice
+
+                    if self.segmentFinalizing {
+                        self.commitCompletedSegment(seq: mySeq)
+                        return
+                    }
+
+                    self.audioQueue.async { [weak self] in
+                        guard let self else { return }
+                        let stillTalking = self.segmentActive
+                            && Date().timeIntervalSince(self.lastSpeechAt) < 1.35
+                        DispatchQueue.main.async {
+                            guard mySeq == self.segmentSeq else { return }
+                            if stillTalking {
+                                if self.segmentRetryCount < 2 {
+                                    self.segmentRetryCount += 1
+                                    self.carriedTranscript = self.currentTranscript
+                                    let useOnDevice = recognizer.supportsOnDeviceRecognition && !self.preferCloudNext
+                                    let altRec = (useOnDevice
+                                        ? recognizer
+                                        : (SFSpeechRecognizer(locale: Locale(identifier: "en-US")) ?? recognizer))
+                                    self.replayBufferedSegment(
+                                        recognizer: altRec,
+                                        forceOnDevice: altRec.supportsOnDeviceRecognition && !self.preferCloudNext,
+                                        preserveTranscript: true
+                                    )
+                                } else {
+                                    // Stop retrying Apple mid-sentence, keep recording full audio until user stops!
+                                    self.currentTask?.cancel()
+                                    self.currentTask = nil
+                                    self.audioQueue.async { [weak self] in
+                                        self?.currentRequest?.endAudio()
+                                        self?.currentRequest = nil
+                                    }
+                                }
+                                return
+                            }
                             self.commitCompletedSegment(seq: mySeq)
-                            return
                         }
-                        if hadAudio && self.segmentRetryCount == 0 {
-                            self.segmentRetryCount += 1
-                            let altRec = (SFSpeechRecognizer(locale: Locale(identifier: "en-IN")) ?? recognizer)
-                            self.replayBufferedSegment(recognizer: altRec, forceOnDevice: false)
-                            return
-                        }
-                        self.commitCompletedSegment(seq: mySeq)
-                    } else {
-                        self.commitCompletedSegment(seq: mySeq)
                     }
                 }
             }
         }
     }
 
-    private func replayBufferedSegment(recognizer: SFSpeechRecognizer, forceOnDevice: Bool = false) {
+    private func replayBufferedSegment(
+        recognizer: SFSpeechRecognizer,
+        forceOnDevice: Bool = false,
+        preserveTranscript: Bool = false
+    ) {
         audioQueue.async { [weak self] in
             guard let self else { return }
-            let replay = self.segmentBuffers
+            let replay = preserveTranscript ? Array(self.segmentBuffers.suffix(8)) : self.segmentBuffers
             self.currentRequest?.endAudio()
             let req = self.makeRecognitionRequest(forceOnDevice: forceOnDevice)
             for chunk in replay {
-                if let buf = chunk.pcmBuffer {
+                if let buf = self.buildSpeechFloatBuffer(chunk.monoSamples, sampleRate: chunk.sampleRate, gain: min(4.0, self.agcGain)) {
                     req.append(buf)
                 }
             }
@@ -1628,8 +1890,13 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             }
             self.currentRequest = self.segmentActive ? req : nil
             DispatchQueue.main.async { [weak self] in
-                self?.segmentLastAttemptOnDevice = forceOnDevice
-                self?.attachRecognitionTask(req: req, recognizer: recognizer)
+                guard let self else { return }
+                self.segmentLastAttemptOnDevice = forceOnDevice
+                self.asrSessionStartedAt = Date()
+                if preserveTranscript {
+                    self.currentTranscript = self.carriedTranscript
+                }
+                self.attachRecognitionTask(req: req, recognizer: recognizer, preserveTranscript: preserveTranscript)
             }
         }
     }
@@ -1658,7 +1925,8 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             return EndpointDecision(hangover: 1.2, kind: "filler", isFillerOnly: true)
         }
         if words.count == 1 && endpointStandaloneCommands.contains(words[0]) {
-            return EndpointDecision(hangover: 0.48, kind: "command", isFillerOnly: false)
+            let hang: TimeInterval = ["stop", "cancel", "abort"].contains(words[0]) ? 0.45 : 0.78
+            return EndpointDecision(hangover: hang, kind: "command", isFillerOnly: false)
         }
 
         // Ignore leading hesitation/filler words when judging the shape of the utterance.
@@ -1698,24 +1966,24 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         }
 
         if endpointIncompleteTrailing.contains(last) || endsComma || endsEllipsis {
-            return EndpointDecision(hangover: 2.2, kind: "incomplete", isFillerOnly: false)
+            return EndpointDecision(hangover: 2.5, kind: "incomplete", isFillerOnly: false)
         }
         if endpointHesitationWords.contains(last) {
-            return EndpointDecision(hangover: 1.75, kind: "hesitation", isFillerOnly: false)
+            return EndpointDecision(hangover: 2.1, kind: "hesitation", isFillerOnly: false)
         }
         if endpointCommandVerbs.contains(first), contentWords.count >= 2 {
-            return EndpointDecision(hangover: 0.55, kind: "command", isFillerOnly: false)
+            return EndpointDecision(hangover: 0.85, kind: "command", isFillerOnly: false)
         }
         if endsQuestion || (contentWords.count >= 3 && endpointQuestionStarts.contains(first)) {
-            return EndpointDecision(hangover: 0.80, kind: "question", isFillerOnly: false)
+            return EndpointDecision(hangover: 1.15, kind: "question", isFillerOnly: false)
         }
         if endsTerminal {
-            return EndpointDecision(hangover: 0.78, kind: "complete", isFillerOnly: false)
+            return EndpointDecision(hangover: 1.05, kind: "complete", isFillerOnly: false)
         }
         if contentWords.count >= 8 {
-            return EndpointDecision(hangover: 1.0, kind: "sentence", isFillerOnly: false)
+            return EndpointDecision(hangover: 1.30, kind: "sentence", isFillerOnly: false)
         }
-        return EndpointDecision(hangover: 1.1, kind: "phrase", isFillerOnly: false)
+        return EndpointDecision(hangover: 1.45, kind: "phrase", isFillerOnly: false)
     }
 
     /// Removes leading filler words ("um, open Safari"), inline hesitation
@@ -1772,7 +2040,8 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         let hasTokens = !snapshotText.isEmpty && !isFillerOnlyUtterance(snapshotText)
         let decision = analyzeEndpoint(snapshotText)
         let hangover = decision.hangover
-        let tokenFreezeTimeout = hangover + 0.65
+        let tokenFreezeTimeout = hangover + 0.90
+        let manualWaitEmptyGrace: TimeInterval = manualPushToTalkActive ? 3.5 : hangover
 
         audioQueue.async { [weak self] in
             guard let self, self.segmentActive else { return }
@@ -1781,12 +2050,10 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             let silenceSinceToken = now.timeIntervalSince(self.lastTokenUpdateAt)
             let totalElapsed = now.timeIntervalSince(self.segmentStartedAt)
 
-            // Wait until BOTH mic energy AND ASR token stream settle past the semantic
-            // hangover, OR until tokens freeze cleanly past tokenFreezeTimeout (prevents
-            // fan/room noise from delaying auto-send up to the 25s safety cap).
-            let acousticAndSemanticSettled = silenceSinceEnergy >= hangover && silenceSinceToken >= hangover
+            let requiredQuiet = hasTokens ? hangover : manualWaitEmptyGrace
+            let acousticAndSemanticSettled = silenceSinceEnergy >= requiredQuiet && silenceSinceToken >= requiredQuiet
             let tokensFrozen = hasTokens && silenceSinceToken >= tokenFreezeTimeout
-            if acousticAndSemanticSettled || tokensFrozen || totalElapsed >= 25.0 {
+            if acousticAndSemanticSettled || tokensFrozen || totalElapsed >= 28.0 {
                 DispatchQueue.main.async {
                     self.finishSpeechSegment()
                 }
@@ -1806,7 +2073,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         emitToJS(["type": "mic_level", "level": 0.0])
 
         finalizeFallbackTimer?.invalidate()
-        finalizeFallbackTimer = Timer.scheduledTimer(withTimeInterval: 0.35, repeats: false) { [weak self] _ in
+        finalizeFallbackTimer = Timer.scheduledTimer(withTimeInterval: 0.38, repeats: false) { [weak self] _ in
             self?.commitCompletedSegment(seq: mySeq)
         }
     }
@@ -1827,6 +2094,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         let manualFollowUp = manualPushToTalkActive
         manualPushToTalkActive = false
         currentTranscript = ""
+        carriedTranscript = ""
         currentTask?.cancel()
         currentTask = nil
         emitToJS(["type": "mic_level", "level": 0.0])
@@ -1836,16 +2104,22 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             self.segmentActive = false
             self.currentRequest = nil
             let captured = self.segmentBuffers
+            let voicedChunks = self.segmentVoicedChunks
             let peakRms = self.segmentPeakRms
+            let floorSnap = self.noiseFloor
             let duration = Date().timeIntervalSince(self.segmentStartedAt)
             self.segmentBuffers.removeAll()
+            self.segmentVoicedChunks = 0
             self.segmentPeakRms = 0
 
             DispatchQueue.main.async { [weak self] in
-                self?.handleCapturedSegmentOnMain(
+                guard let self else { return }
+                self.handleCapturedSegmentOnMain(
                     appleRaw: appleRaw,
                     pcmBuffers: captured,
+                    voicedChunks: voicedChunks,
                     peakRms: peakRms,
+                    ambientFloor: floorSnap,
                     duration: duration,
                     wasManualFollowUp: manualFollowUp
                 )
@@ -1856,30 +2130,57 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
     private func handleCapturedSegmentOnMain(
         appleRaw: String,
         pcmBuffers: [CapturedAudioChunk],
+        voicedChunks: Int,
         peakRms: Float,
+        ambientFloor: Float,
         duration: TimeInterval,
         wasManualFollowUp: Bool
     ) {
+        let snr = peakRms / max(ambientFloor, 0.00025)
+        let appleWords = appleRaw.split(whereSeparator: { $0.isWhitespace })
+        let singleWordNorm = appleRaw.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+        let inFollowUpWindow = wasManualFollowUp
+            || !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || Date() < followUpUntil
+
+        let sampleRate = max(1.0, pcmBuffers.first?.sampleRate ?? 44100.0)
+        let totalSrcFrames = pcmBuffers.reduce(0) { $0 + $1.monoSamples.count }
+        let srcSeconds = Double(totalSrcFrames) / sampleRate
+
+        // Reject only sub-220ms clicks or sub-threshold ambient noise with no Apple Speech text
+        if appleRaw.isEmpty && (srcSeconds < 0.22 || peakRms < max(0.0016, ambientFloor * 1.6)) {
+            debugLog("ignored_short_transient voiced=\(voicedChunks) secs=\(String(format: "%.2f", srcSeconds)) peak=\(String(format: "%.5f", peakRms))")
+            restoreIdleCaptionIfIdle()
+            return
+        }
+        if appleWords.count == 1
+            && ambiguousNoiseTokens.contains(singleWordNorm)
+            && !inFollowUpWindow
+            && peakRms < 0.0032
+            && snr < 1.85
+        {
+            debugLog("ignored_noise_token=\"\(appleRaw)\" peak=\(String(format: "%.5f", peakRms)) floor=\(String(format: "%.5f", ambientFloor)) snr=\(String(format: "%.2f", snr))")
+            restoreIdleCaptionIfIdle()
+            return
+        }
+
         // Immediate 0ms reflexes for Stop/Clear or short confident 1-2 word Apple Speech hits
         if !appleRaw.isEmpty && (isStopPhrase(appleRaw) || isClearDraftPhrase(appleRaw)) {
             processCompletedSpokenText(appleRaw, wasManualFollowUp: wasManualFollowUp)
             return
         }
-        let appleWords = appleRaw.split(whereSeparator: { $0.isWhitespace })
         if appleWords.count >= 1 && appleWords.count <= 2 && analyzeEndpoint(appleRaw).kind == "command" {
-            debugLog("fast_apple_command=\"\(appleRaw)\" peak=\(String(format: "%.4f", peakRms))")
+            debugLog("fast_apple_command=\"\(appleRaw)\" peak=\(String(format: "%.5f", peakRms)) snr=\(String(format: "%.2f", snr))")
             processCompletedSpokenText(appleRaw, wasManualFollowUp: wasManualFollowUp)
             return
         }
 
-        // Convert captured active-channel Float samples -> normalized 16kHz Mono Int16 WAV
-        // when Apple Speech came back empty on real speech OR on multi-word phrases.
-        let sampleRate = max(1.0, pcmBuffers.first?.sampleRate ?? 44100.0)
-        let totalSrcFrames = pcmBuffers.reduce(0) { $0 + $1.monoSamples.count }
-        let srcSeconds = Double(totalSrcFrames) / sampleRate
+        // Convert captured active-channel Float samples -> anti-aliased normalized 16kHz Mono WAV
+        // when Apple Speech came back empty on sustained speech OR on multi-word phrases.
+        let hasSpokenSignal = peakRms >= max(0.0018, ambientFloor * 1.65)
         let shouldRefineWithWhisper = !pcmBuffers.isEmpty
-            && srcSeconds >= 0.40
-            && peakRms >= 0.0105
+            && srcSeconds >= 0.32
+            && hasSpokenSignal
             && (appleRaw.isEmpty || appleWords.count >= 3)
 
         if shouldRefineWithWhisper, let coreIn = coreStdin {
@@ -1887,7 +2188,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             let wavUrl = URL(fileURLWithPath: "/tmp/tokiyofall-\(wavId).wav")
             if writeWav16kMono(pcmBuffers, to: wavUrl) {
                 let caption = appleRaw.isEmpty ? "Transcribing…" : "\"\(appleRaw)\" · verifying…"
-                updateMiniPill(state: "listening", caption: caption)
+                syncExecutionIndicators(fallbackState: "listening", caption: caption)
                 emitToJS(["type": "state", "state": "listening", "provider": "", "model": "", "caption": caption])
 
                 let timer = Timer.scheduledTimer(withTimeInterval: 3.5, repeats: false) { [weak self] _ in
@@ -1895,7 +2196,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
                 }
                 pendingTranscriptions[wavId] = (fallback: appleRaw, wasManualFollowUp: wasManualFollowUp, timer: timer)
 
-                let hint = "TokiyoFall, OpenCode, Safari, Chrome, YouTube, Gmail, GitHub, VS Code, Terminal, click, scroll, open"
+                let hint = "TokiyoFall, OpenCode, Safari, Chrome, Gmail, GitHub, Spotify, Terminal"
                 if let data = try? JSONSerialization.data(withJSONObject: [
                     "type": "transcribe",
                     "id": wavId,
@@ -1905,17 +2206,17 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
                 ]) {
                     coreIn.write(data)
                     coreIn.write(Data([0x0A]))
-                    debugLog("whisper_req id=\(wavId) secs=\(String(format: "%.2f", srcSeconds)) peak=\(String(format: "%.4f", peakRms)) apple=\"\(appleRaw)\"")
+                    debugLog("whisper_req id=\(wavId) secs=\(String(format: "%.2f", srcSeconds)) voiced=\(voicedChunks) peak=\(String(format: "%.5f", peakRms)) snr=\(String(format: "%.2f", snr)) apple=\"\(appleRaw)\"")
                     return
                 }
             }
         }
 
         if !appleRaw.isEmpty {
-            debugLog("apple_commit=\"\(appleRaw)\" peak=\(String(format: "%.4f", peakRms))")
+            debugLog("apple_commit=\"\(appleRaw)\" peak=\(String(format: "%.5f", peakRms)) snr=\(String(format: "%.2f", snr))")
             processCompletedSpokenText(appleRaw, wasManualFollowUp: wasManualFollowUp)
         } else {
-            resetIdleStatusCaption()
+            restoreIdleCaptionIfIdle()
         }
     }
 
@@ -1955,9 +2256,15 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             if av > peak { peak = av }
         }
 
-        // Smooth automatic gain normalization so low-gain laptop mic speech (~0.01 = -40dB)
-        // becomes crisp conversational level (-3dB) for Whisper without boosting pure silence.
-        let gain: Float = peak >= 0.005 ? min(36.0, 0.70 / peak) : 1.0
+        // Smooth automatic gain normalization so low-gain laptop mic speech becomes crisp
+        // for Whisper, preceded by a gentle 5-tap zero-phase low-pass filter to eliminate decimation aliasing.
+        let gain: Float = peak >= 0.0008 ? min(64.0, 0.72 / peak) : 1.0
+        var filtered = mono
+        if count > 4 {
+            for i in 2..<(count - 2) {
+                filtered[i] = 0.1 * mono[i - 2] + 0.2 * mono[i - 1] + 0.4 * mono[i] + 0.2 * mono[i + 1] + 0.1 * mono[i + 2]
+            }
+        }
 
         let step = srcRate / 16000.0
         let outCount = max(1, Int(Double(count - 1) / step))
@@ -1967,7 +2274,7 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
             let i0 = min(count - 1, Int(pos))
             let i1 = min(count - 1, i0 + 1)
             let frac = Float(pos - Double(i0))
-            let s = (mono[i0] + frac * (mono[i1] - mono[i0])) * gain * 32767.0
+            let s = (filtered[i0] + frac * (filtered[i1] - filtered[i0])) * gain * 32767.0
             let clamped = Int16(max(-32767.0, min(32767.0, s)))
             var le = clamped.littleEndian
             pcmBytes.append(Data(bytes: &le, count: 2))
@@ -2025,8 +2332,8 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         if isStopPhrase(raw) {
             draftText = ""
             emitToJS(["type": "transcript_draft", "text": ""])
-            cancelActiveExecution()
-            emitToJS(["type": "done", "summary": "Stopped.", "provider": "native", "model": "voice"])
+            cancelExecution(taskId: nil)
+            emitToJS(["type": "done", "summary": "Stopped all tasks.", "provider": "native", "model": "voice"])
             return
         }
 
@@ -2155,8 +2462,9 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
 
     private func executeRecognizedVoiceCommand(_ cmd: String) {
         followUpUntil = Date().addingTimeInterval(10.0)
-        emitToJS(["type": "voice_command", "text": cmd, "provider": selectedProvider])
-        dispatchPromptToCore(text: cmd, provider: selectedProvider)
+        let tid = nextTaskId()
+        emitToJS(["type": "voice_command", "task_id": tid, "text": cmd, "provider": selectedProvider])
+        dispatchPromptToCore(text: cmd, provider: selectedProvider, taskId: tid)
     }
 
     private func resetIdleStatusCaption() {
@@ -2164,6 +2472,8 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         let cap: String
         if !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             cap = sendHint
+        } else if isExecuting {
+            cap = activeTasks.count > 1 ? "\(activeTasks.count) background tasks running" : "Background task running"
         } else {
             switch voiceMode {
             case .wake:
@@ -2176,8 +2486,10 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
                 cap = "Manual · Press ⌥⇧Space to talk"
             }
         }
-        updateMiniPill(state: "idle", caption: cap)
-        emitToJS(["type": "state", "state": "idle", "provider": "", "model": "", "caption": cap])
+        syncExecutionIndicators(fallbackState: isExecuting ? "thinking" : "idle", caption: cap)
+        if !isExecuting {
+            emitToJS(["type": "state", "state": "idle", "provider": "", "model": "", "caption": cap])
+        }
     }
 
     private func isStopPhrase(_ text: String) -> Bool {
@@ -2207,11 +2519,40 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         return nil
     }
 
+    /// Native sample-rate mono Float32 buffer with synchronous lookahead peak limiting
+    /// (zero decimation aliasing, zero square-wave overdrive clipping for Apple Speech).
+    private func buildSpeechFloatBuffer(_ samples: [Float], sampleRate: Double, gain: Float) -> AVAudioPCMBuffer? {
+        let count = samples.count
+        guard count > 0, sampleRate > 0 else { return nil }
+        let fmt = (speechFloatFormat.sampleRate == sampleRate)
+            ? speechFloatFormat
+            : (AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false) ?? speechFloatFormat)
+
+        var chunkPeak: Float = 0
+        for s in samples {
+            let a = abs(s)
+            if a > chunkPeak { chunkPeak = a }
+        }
+        let peakSafeCap: Float = chunkPeak > 0.0005 ? (0.72 / chunkPeak) : 6.0
+        let effectiveGain = max(1.0, min(gain, peakSafeCap, 8.0))
+
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(count)),
+              let dst = pcm.floatChannelData else {
+            return nil
+        }
+        pcm.frameLength = AVAudioFrameCount(count)
+        let outPtr = dst[0]
+        for i in 0..<count {
+            outPtr[i] = max(-0.98, min(0.98, samples[i] * effectiveGain))
+        }
+        return pcm
+    }
+
     private func captureAudioChunk(_ buffer: AVAudioPCMBuffer) -> CapturedAudioChunk {
         let n = Int(buffer.frameLength)
         let sr = max(1.0, buffer.format.sampleRate)
         guard n > 0 else {
-            return CapturedAudioChunk(pcmBuffer: nil, monoSamples: [], sampleRate: sr, rms: 0, ch0Rms: 0, ch1Rms: 0)
+            return CapturedAudioChunk(monoSamples: [], sampleRate: sr, rms: 0, ch0Rms: 0, ch1Rms: 0)
         }
 
         let channels = max(1, Int(buffer.format.channelCount))
@@ -2220,57 +2561,52 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
         var ch1Rms: Float = 0
         var bestRms: Float = 0
 
-        // Deep copy the AVAudioPCMBuffer while still inside the tap callback
-        var copiedBuf: AVAudioPCMBuffer?
-        if let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) {
-            copy.frameLength = buffer.frameLength
-            if let srcF = buffer.floatChannelData, let dstF = copy.floatChannelData {
-                let ptrCount = buffer.format.isInterleaved ? 1 : channels
-                let elemCount = buffer.format.isInterleaved ? n * channels : n
-                for c in 0..<ptrCount {
-                    dstF[c].assign(from: srcF[c], count: elemCount)
-                }
-                copiedBuf = copy
-            } else if let srcI = buffer.int16ChannelData, let dstI = copy.int16ChannelData {
-                let ptrCount = buffer.format.isInterleaved ? 1 : channels
-                let elemCount = buffer.format.isInterleaved ? n * channels : n
-                for c in 0..<ptrCount {
-                    dstI[c].assign(from: srcI[c], count: elemCount)
-                }
-                copiedBuf = copy
-            }
-        }
-
         if let floatChannels = buffer.floatChannelData {
             if buffer.format.isInterleaved || channels == 1 {
                 let ptr = floatChannels[0]
+                var mean0: Float = 0
+                var mean1: Float = 0
+                for i in 0..<n {
+                    mean0 += ptr[buffer.format.isInterleaved ? i * channels : i]
+                    if channels > 1 {
+                        mean1 += ptr[i * channels + 1]
+                    }
+                }
+                mean0 /= Float(n)
+                mean1 /= Float(n)
                 var sum0: Float = 0
                 var sum1: Float = 0
                 for i in 0..<n {
-                    let s0 = ptr[buffer.format.isInterleaved ? i * channels : i]
+                    let s0 = ptr[buffer.format.isInterleaved ? i * channels : i] - mean0
                     sum0 += s0 * s0
                     if channels > 1 {
-                        let s1 = ptr[i * channels + 1]
+                        let s1 = ptr[i * channels + 1] - mean1
                         sum1 += s1 * s1
                     }
                 }
                 ch0Rms = sqrt(sum0 / Float(n))
                 ch1Rms = channels > 1 ? sqrt(sum1 / Float(n)) : 0
                 let useCh1 = channels > 1 && ch1Rms > ch0Rms * 1.15
+                let chosenMean = useCh1 ? mean1 : mean0
                 bestRms = max(ch0Rms, ch1Rms)
                 for i in 0..<n {
-                    mono[i] = ptr[buffer.format.isInterleaved ? (i * channels + (useCh1 ? 1 : 0)) : i]
+                    mono[i] = ptr[buffer.format.isInterleaved ? (i * channels + (useCh1 ? 1 : 0)) : i] - chosenMean
                 }
             } else {
-                // Non-interleaved stereo/multi-channel Float32 (standard macOS AVAudioEngine input):
-                // pick the channel with stronger active voice signal so an unused/quiet ch0 never zeros speech.
+                // Non-interleaved stereo/multi-channel Float32: subtract per-channel DC bias first,
+                // then pick the channel with strongest active vocal energy.
+                var chMeans = [Float](repeating: 0, count: channels)
                 var chRms = [Float](repeating: 0, count: channels)
                 for c in 0..<channels {
                     let ptr = floatChannels[c]
+                    var m: Float = 0
+                    for i in 0..<n { m += ptr[i] }
+                    m /= Float(n)
+                    chMeans[c] = m
                     var sum: Float = 0
                     for i in 0..<n {
-                        let s = ptr[i]
-                        sum += s * s
+                        let d = ptr[i] - m
+                        sum += d * d
                     }
                     chRms[c] = sqrt(sum / Float(n))
                 }
@@ -2284,27 +2620,31 @@ final class TokiyoFallController: NSObject, NSApplicationDelegate, WKScriptMessa
                     }
                 }
                 let srcPtr = floatChannels[bestCh]
+                let bestMean = chMeans[bestCh]
                 for i in 0..<n {
-                    mono[i] = srcPtr[i]
+                    mono[i] = srcPtr[i] - bestMean
                 }
             }
-            return CapturedAudioChunk(pcmBuffer: copiedBuf, monoSamples: mono, sampleRate: sr, rms: bestRms, ch0Rms: ch0Rms, ch1Rms: ch1Rms)
+            return CapturedAudioChunk(monoSamples: mono, sampleRate: sr, rms: bestRms, ch0Rms: ch0Rms, ch1Rms: ch1Rms)
         }
 
         if let intChannels = buffer.int16ChannelData {
             let scale: Float = 1.0 / 32768.0
             let ptr = intChannels[0]
+            var mean: Float = 0
+            for i in 0..<n { mean += Float(ptr[i]) * scale }
+            mean /= Float(n)
             var sum: Float = 0
             for i in 0..<n {
-                let s = Float(ptr[i]) * scale
+                let s = Float(ptr[i]) * scale - mean
                 mono[i] = s
                 sum += s * s
             }
             ch0Rms = sqrt(sum / Float(n))
-            return CapturedAudioChunk(pcmBuffer: copiedBuf, monoSamples: mono, sampleRate: sr, rms: ch0Rms, ch0Rms: ch0Rms, ch1Rms: 0)
+            return CapturedAudioChunk(monoSamples: mono, sampleRate: sr, rms: ch0Rms, ch0Rms: ch0Rms, ch1Rms: 0)
         }
 
-        return CapturedAudioChunk(pcmBuffer: copiedBuf, monoSamples: mono, sampleRate: sr, rms: 0, ch0Rms: 0, ch1Rms: 0)
+        return CapturedAudioChunk(monoSamples: mono, sampleRate: sr, rms: 0, ch0Rms: 0, ch1Rms: 0)
     }
 }
 
