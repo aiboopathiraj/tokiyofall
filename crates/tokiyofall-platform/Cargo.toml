@@ -1,0 +1,18 @@
+[package]
+name = "tokiyofall-platform"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+image = { workspace = true }
+parking_lot = "0.12"
+tokio = { workspace = true }
+tokiyofall-core = { workspace = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = { workspace = true }
+core-graphics = { workspace = true }
+objc2 = { workspace = true }

@@ -1,0 +1,20 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# macOS app bundle build output
+/dist/
+
+# Unrelated local video assets
+/shorts/
+
+# Environment files & logs
+.env
+.env.*
+!.env.example
+*.log
+
+# OS / editor noise
+.DS_Store
+*.swp
+*~

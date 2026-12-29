@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>TokiyoFall</title>
+<style>
+  :root {
+    --bg: rgba(18, 20, 28, 0.36);
+    --text: #f3f5fa;
+    --muted: rgba(235, 240, 255, 0.65);
+    --cyan: #3ee6ff;
+    --violet: #9b6bff;
+    --pink: #ff5ca8;
+    --ok: #38e58d;
+    --warn: #ffb84d;
+    --err: #ff6b6b;
+  }
+  * { box-sizing: border-box; user-select: none; }
+  html, body {
+    margin: 0; padding: 0;
+    width: 100%; height: 100%;
+    background: transparent;
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    overflow: hidden;
+  }
+  .shell {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    padding: 8px 14px 12px;
+    background: var(--bg);
+  }
+  .controls-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    margin-bottom: 6px;
+  }
+  .badges { display: flex; align-items: center; gap: 5px; }
+  .pill {
+    font-size: 10.5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(255,255,255,0.08);
+    border: 1px solid rgba(255,255,255,0.10);
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    cursor: pointer;
+  }
+  .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 6px var(--ok); }
+  .dot.warn { background: var(--warn); box-shadow: 0 0 6px var(--warn); }
+
+  .mode-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .mode-chip {
+    font-size: 10.5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(255,255,255,0.10);
+    background: rgba(255,255,255,0.05);
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .mode-chip.active {
+    background: rgba(62, 230, 255, 0.18);
+    border-color: rgba(62, 230, 255, 0.45);
+    color: #b8f6ff;
+    font-weight: 600;
+  }
+  .send-chip {
+    font-size: 10.5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(155, 107, 255, 0.40);
+    background: rgba(155, 107, 255, 0.16);
+    color: #dfd0ff;
+    cursor: pointer;
+    font-weight: 500;
+  }
+  .send-chip.autosend {
+    border-color: rgba(56, 229, 141, 0.45);
+    background: rgba(56, 229, 141, 0.16);
+    color: #bdf7d8;
+  }
+
+  .orb-stage {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 2px 0;
+  }
+  #orb { width: 104px; height: 104px; cursor: pointer; }
+  .status-caption {
+    margin-top: 2px;
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+    max-width: 100%;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .feed {
+    flex: 1;
+    min-height: 0;
+    margin: 8px 0;
+    padding: 8px 10px;
+    border-radius: 14px;
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    overflow-y: auto;
+    font-size: 12.5px;
+    line-height: 1.45;
+    user-select: text;
+  }
+  .feed:empty::before {
+    content: "Listening — speak naturally, or type and press ↵…";
+    color: rgba(255, 255, 255, 0.36);
+  }
+  .msg-user { color: #8ad8ff; margin-bottom: 6px; font-weight: 500; }
+  .msg-tool { color: #b8a8ff; font-size: 11.5px; margin: 2px 0; font-family: ui-monospace, SFMono-Regular, monospace; }
+  .msg-bot { color: var(--text); margin-bottom: 8px; white-space: pre-wrap; }
+  .msg-err { color: var(--err); margin-bottom: 6px; }
+  .perm-link {
+    display: inline-block;
+    margin-top: 4px;
+    padding: 4px 9px;
+    border-radius: 8px;
+    background: rgba(62, 230, 255, 0.16);
+    color: var(--cyan);
+    font-size: 11.5px;
+    border: 1px solid rgba(62, 230, 255, 0.35);
+    cursor: pointer;
+  }
+
+  .confirm-card {
+    display: none;
+    margin-bottom: 8px;
+    padding: 10px 12px;
+    border-radius: 14px;
+    background: rgba(255, 184, 77, 0.14);
+    border: 1px solid rgba(255, 184, 77, 0.45);
+  }
+  .confirm-card.visible { display: block; }
+  .confirm-title { font-size: 11.5px; font-weight: 600; color: var(--warn); margin-bottom: 4px; }
+  .confirm-text { font-size: 12px; margin-bottom: 8px; color: var(--text); }
+  .confirm-actions { display: flex; gap: 8px; justify-content: flex-end; }
+  .btn {
+    border: none;
+    border-radius: 10px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .btn-deny { background: rgba(255,255,255,0.12); color: var(--text); }
+  .btn-allow { background: var(--ok); color: #09130d; }
+
+  .composer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 16px;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+  }
+  .composer input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    outline: none;
+    color: var(--text);
+    font-size: 13.5px;
+    user-select: text;
+  }
+  .composer input::placeholder { color: rgba(255,255,255,0.42); }
+  .icon-btn {
+    width: 30px; height: 30px;
+    border-radius: 50%;
+    border: none;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer;
+    font-size: 14px;
+    color: var(--text);
+    background: rgba(255,255,255,0.10);
+    flex-shrink: 0;
+    transition: transform 0.12s ease, background 0.15s ease;
+  }
+  .icon-btn:hover { background: rgba(255,255,255,0.18); transform: scale(1.05); }
+  .icon-btn.active { background: linear-gradient(135deg, var(--cyan), var(--pink)); color: #0b0e14; }
+  .icon-btn.stop { background: rgba(255, 107, 107, 0.25); color: #ff9f9f; }
+  .footer-hint {
+    margin-top: 6px;
+    display: flex;
+    justify-content: space-between;
+    font-size: 10.5px;
+    color: rgba(255,255,255,0.40);
+  }
+  select.provider-select {
+    background: rgba(255,255,255,0.08);
+    color: var(--muted);
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 999px;
+    padding: 2px 8px;
+    outline: none;
+    font-size: 10.5px;
+    cursor: pointer;
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <div class="controls-bar">
+    <select id="providerSel" class="provider-select" title="Model provider">
+      <option value="auto">Auto (Free)</option>
+      <option value="agy">agy (Gemini)</option>
+      <option value="opencode">OpenCode</option>
+    </select>
+    <div class="badges">
+      <button id="voiceReplyBtn" class="pill" title="Toggle spoken Jarvis replies">
+        <span id="voiceDot" class="dot ok"></span>
+        <span id="voiceLabel">Speak On</span>
+      </button>
+      <button id="newChatBtn" class="pill" title="Start a fresh conversation (keeps the warm process, clears context)">＋ New Chat</button>
+      <div id="permPill" class="pill" title="Click to refresh status">
+        <span id="permDot" class="dot warn"></span>
+        <span id="provText">Checking…</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="mode-row">
+    <button class="mode-chip" data-mode="wake" title="Listens continuously for Hey Tokyo / Jarvis">Jarvis</button>
+    <button class="mode-chip active" data-mode="always" title="Dictation-first: captures all spoken speech">Always-On</button>
+    <button class="mode-chip" data-mode="manual" title="Press ⌥⇧Space to talk">Manual</button>
+    <button id="sendModeBtn" class="send-chip autosend" title="Auto: Smart sends when your thought is complete; toggle to manual 'Here you go' draft mode">Send: Auto · Smart</button>
+  </div>
+
+  <div class="orb-stage">
+    <canvas id="orb" width="208" height="208" title="Tap to talk / Tap while speaking to send immediately"></canvas>
+    <div id="caption" class="status-caption">Ready</div>
+  </div>
+
+  <div id="feed" class="feed"></div>
+
+  <div id="confirmCard" class="confirm-card">
+    <div class="confirm-title">Confirmation Required</div>
+    <div id="confirmReason" class="confirm-text"></div>
+    <div class="confirm-actions">
+      <button id="denyBtn" class="btn btn-deny">Deny</button>
+      <button id="allowBtn" class="btn btn-allow">Allow</button>
+    </div>
+  </div>
+
+  <div class="composer">
+    <input id="promptInput" type="text" placeholder="Speak naturally — smart send when your thought is complete…" autofocus />
+    <button id="stopBtn" class="icon-btn stop" title="Stop / Cancel (Esc Esc)" style="display:none;">■</button>
+    <button id="sendBtn" class="icon-btn" title="Send now (Enter)">↑</button>
+  </div>
+
+  <div class="footer-hint">
+    <span>Say "Stop" or move mouse to interrupt</span>
+    <span id="quotaHint">agy: —</span>
+  </div>
+</div>
+
+<script>
+  const post = (payload) => {
+    if (window.webkit?.messageHandlers?.tokiyofall) {
+      window.webkit.messageHandlers.tokiyofall.postMessage(payload);
+    }
+  };
+
+  let appState = "idle";
+  let voiceMode = "always";
+  let autoSendVoice = true;
+  let voiceReply = true;
+  let micLevel = 0;
+  let pendingConfirmId = null;
+  let currentBotDiv = null;
+  let lastStatus = null;
+  let lastStatusRequestAt = 0;
+
+  function requestStatus(force) {
+    const now = Date.now();
+    if (!force && now - lastStatusRequestAt < 1500) return;
+    lastStatusRequestAt = now;
+    post({ action: "refreshStatus" });
+  }
+
+  const feed = document.getElementById("feed");
+  const promptInput = document.getElementById("promptInput");
+  const caption = document.getElementById("caption");
+  const stopBtn = document.getElementById("stopBtn");
+  const sendBtn = document.getElementById("sendBtn");
+  const sendModeBtn = document.getElementById("sendModeBtn");
+  const newChatBtn = document.getElementById("newChatBtn");
+  const providerSel = document.getElementById("providerSel");
+  const permPill = document.getElementById("permPill");
+  const permDot = document.getElementById("permDot");
+  const provText = document.getElementById("provText");
+  const quotaHint = document.getElementById("quotaHint");
+  const voiceReplyBtn = document.getElementById("voiceReplyBtn");
+  const voiceDot = document.getElementById("voiceDot");
+  const voiceLabel = document.getElementById("voiceLabel");
+  const confirmCard = document.getElementById("confirmCard");
+  const confirmReason = document.getElementById("confirmReason");
+  const modeChips = Array.from(document.querySelectorAll(".mode-chip[data-mode]"));
+
+  modeChips.forEach((chip) => {
+    chip.onclick = () => {
+      voiceMode = chip.dataset.mode;
+      modeChips.forEach((c) => c.classList.toggle("active", c === chip));
+      post({ action: "setVoiceMode", mode: voiceMode });
+    };
+  });
+
+  newChatBtn.onclick = () => {
+    post({ action: "newChat" });
+    feed.innerHTML = "";
+    currentBotDiv = null;
+    promptInput.value = "";
+    setUiState("idle", "New conversation · Ready");
+    promptInput.focus();
+  };
+
+  sendModeBtn.onclick = () => {
+    autoSendVoice = !autoSendVoice;
+    sendModeBtn.classList.toggle("autosend", autoSendVoice);
+    sendModeBtn.textContent = autoSendVoice ? "Send: Auto · Smart" : 'Send: "Here you go"';
+    promptInput.placeholder = autoSendVoice
+      ? "Speak naturally — smart send when your thought is complete…"
+      : 'Speak, then say "here you go" or press ↵ / ↑…';
+    post({ action: "setAutoSend", enabled: autoSendVoice });
+  };
+
+  promptInput.addEventListener("input", () => {
+    post({ action: "updateDraft", text: promptInput.value });
+  });
+
+  providerSel.onchange = () => post({ action: "setProvider", provider: providerSel.value });
+
+  function appendMsg(cls, text) {
+    const div = document.createElement("div");
+    div.className = cls;
+    div.textContent = text;
+    feed.appendChild(div);
+    feed.scrollTop = feed.scrollHeight;
+    return div;
+  }
+
+  function submitPrompt(overrideText) {
+    const text = (overrideText ?? promptInput.value).trim();
+    if (!text) return;
+    promptInput.value = "";
+    currentBotDiv = null;
+    appendMsg("msg-user", "You: " + text);
+    setUiState("thinking", "Executing…");
+    post({
+      action: "prompt",
+      text,
+      provider: providerSel.value,
+      voiceReply
+    });
+  }
+
+  function setUiState(state, cap) {
+    appState = state;
+    if (cap) caption.textContent = cap;
+    const busy = state === "thinking" || state === "acting";
+    stopBtn.style.display = busy ? "flex" : "none";
+    sendBtn.style.display = busy ? "none" : "flex";
+  }
+
+  sendBtn.onclick = () => submitPrompt();
+  promptInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      submitPrompt();
+    } else if (e.key === "Escape") {
+      post({ action: "escape" });
+    }
+  });
+
+  document.getElementById("orb").onclick = () => post({ action: "toggleMic" });
+  stopBtn.onclick = () => post({ action: "cancel" });
+  permPill.onclick = () => {
+    const missingScreen = lastStatus ? !lastStatus.screen_recording : false;
+    const missingAx = lastStatus ? !lastStatus.accessibility : false;
+    if (missingScreen || missingAx) {
+      post({
+        action: "openPrivacy",
+        pane: missingScreen ? "Privacy_ScreenCapture" : "Privacy_Accessibility"
+      });
+      setTimeout(() => requestStatus(true), 1500);
+      setTimeout(() => requestStatus(true), 4000);
+    } else {
+      requestStatus(true);
+    }
+  };
+
+  voiceReplyBtn.onclick = () => {
+    voiceReply = !voiceReply;
+    voiceDot.className = voiceReply ? "dot ok" : "dot";
+    voiceLabel.textContent = voiceReply ? "Speak On" : "Speak Off";
+    post({ action: "setVoiceReply", enabled: voiceReply });
+  };
+
+  document.getElementById("allowBtn").onclick = () => {
+    if (pendingConfirmId) {
+      post({ action: "confirmReply", id: pendingConfirmId, approved: true });
+      pendingConfirmId = null;
+      confirmCard.classList.remove("visible");
+    }
+  };
+  document.getElementById("denyBtn").onclick = () => {
+    if (pendingConfirmId) {
+      post({ action: "confirmReply", id: pendingConfirmId, approved: false });
+      pendingConfirmId = null;
+      confirmCard.classList.remove("visible");
+    }
+  };
+
+  window.onTokiyoEvent = (ev) => {
+    switch (ev.type) {
+      case "mic_level": {
+        micLevel = ev.level || 0;
+        break;
+      }
+      case "status": {
+        lastStatus = ev;
+        const permsOk = ev.screen_recording && ev.accessibility;
+        permDot.className = permsOk ? "dot ok" : "dot warn";
+        const missing = [];
+        if (!ev.screen_recording) missing.push("Screen Recording");
+        if (!ev.accessibility) missing.push("Accessibility");
+        permPill.title = permsOk
+          ? "Click to refresh status"
+          : `Missing ${missing.join(" + ")} — click to open System Settings`;
+        const agyOk = ev.agy?.installed;
+        const ocAuth = ev.opencode?.installed && ev.opencode?.authenticated;
+        const w = ev.agy?.quota?.weekly_remaining;
+        const h5 = ev.agy?.quota?.five_hour_remaining;
+        const agyLow = typeof w === "number" && w <= 0.01;
+        const compatList = Array.isArray(ev.compat) ? ev.compat : [];
+        provText.textContent = !permsOk
+          ? "Grant Perms"
+          : ocAuth && agyLow
+            ? "OpenCode · agy 0%"
+            : ocAuth && agyOk
+              ? "agy + opencode"
+              : ocAuth
+                ? "opencode ready"
+                : agyOk && !agyLow
+                  ? "agy ready"
+                  : compatList.length
+                    ? `Fallback: ${compatList[0]}`
+                    : "No provider";
+        const activeOc = ocAuth && (agyLow || !agyOk);
+        if (typeof w === "number") {
+          quotaHint.textContent = (activeOc ? "opencode · " : "")
+            + `agy: ${Math.round(w*100)}% wk · ${Math.round((h5||0)*100)}% 5h`
+            + (compatList.length ? ` · fallback: ${compatList.join(", ")}` : "");
+        } else {
+          quotaHint.textContent = `agy: ${agyOk ? "ready" : "missing"} | oc: ${ocAuth ? "ok" : "unauth"}`
+            + (compatList.length ? ` · fallback: ${compatList.join(", ")}` : "");
+        }
+        quotaHint.title = compatList.length
+          ? `Active failover routes: ${compatList.join(", ")}`
+          : "No API-key/Ollama fallback routes detected (OpenCode/agy only)";
+        break;
+      }
+      case "voice_mode": {
+        voiceMode = ev.mode || "always";
+        modeChips.forEach((c) => c.classList.toggle("active", c.dataset.mode === voiceMode));
+        break;
+      }
+      case "state": {
+        const label = ev.provider ? `${ev.provider} · ${ev.caption}` : ev.caption;
+        setUiState(ev.state || "idle", label);
+        break;
+      }
+      case "transcript_partial": {
+        const trailing = ev.endpoint === "incomplete" || ev.endpoint === "hesitation" ? " …" : "";
+        setUiState("listening", ev.text ? `"${ev.text}"${trailing}` : "Listening…");
+        promptInput.value = ev.text || "";
+        break;
+      }
+      case "transcript_draft": {
+        promptInput.value = ev.text || "";
+        promptInput.focus();
+        break;
+      }
+      case "voice_command": {
+        promptInput.value = "";
+        currentBotDiv = null;
+        appendMsg("msg-user", "You: " + (ev.text || ""));
+        setUiState("thinking", "Running…");
+        break;
+      }
+      case "transcript_final": {
+        promptInput.value = ev.text || "";
+        if (promptInput.value.trim()) submitPrompt();
+        else setUiState("idle", "Ready");
+        break;
+      }
+      case "delta": {
+        if (!currentBotDiv) currentBotDiv = appendMsg("msg-bot", "");
+        currentBotDiv.textContent += ev.text;
+        feed.scrollTop = feed.scrollHeight;
+        break;
+      }
+      case "tool": {
+        appendMsg("msg-tool", `⚙ ${ev.title} (${ev.status})`);
+        break;
+      }
+      case "confirm_request": {
+        pendingConfirmId = ev.id;
+        confirmReason.textContent = ev.reason;
+        confirmCard.classList.add("visible");
+        setUiState("paused", "Waiting for approval…");
+        break;
+      }
+      case "done": {
+        if (!currentBotDiv && ev.summary) appendMsg("msg-bot", ev.summary);
+        currentBotDiv = null;
+        setUiState("idle", ev.provider === "native" ? "Instant · Ready" : `Done (${ev.provider || "ok"})`);
+        promptInput.focus();
+        break;
+      }
+      case "voice_error": {
+        const box = appendMsg("msg-err", ev.message);
+        const btn = document.createElement("button");
+        btn.className = "perm-link";
+        btn.textContent = "Open Privacy Settings";
+        btn.onclick = () => post({ action: "openPrivacy", pane: ev.pane || "Privacy_Microphone" });
+        box.appendChild(document.createElement("br"));
+        box.appendChild(btn);
+        setUiState("idle", "Voice permission needed");
+        break;
+      }
+      case "error": {
+        appendMsg("msg-err", "Error: " + ev.message);
+        currentBotDiv = null;
+        setUiState("idle", "Ready");
+        promptInput.focus();
+        break;
+      }
+      case "focus_input": {
+        promptInput.focus();
+        requestStatus(false);
+        break;
+      }
+    }
+  };
+
+  // Ask for fresh provider/permission status once the DOM and handler are ready.
+  window.addEventListener("load", () => {
+    requestStatus(true);
+    post({ action: "setAutoSend", enabled: autoSendVoice });
+    promptInput.focus();
+  });
+  window.addEventListener("focus", () => requestStatus(false));
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) requestStatus(false);
+  });
+
+  const canvas = document.getElementById("orb");
+  const ctx = canvas.getContext("2d");
+  let phase = 0;
+
+  function drawOrb() {
+    const w = canvas.width, h = canvas.height;
+    const cx = w / 2, cy = h / 2;
+    ctx.clearRect(0, 0, w, h);
+
+    const speed = appState === "acting" ? 0.095 : appState === "thinking" ? 0.07 : appState === "listening" ? 0.10 : 0.028;
+    phase += speed;
+
+    const voiceBoost = appState === "listening" ? micLevel * 20 : 0;
+    const amp = (appState === "listening" ? 8 + voiceBoost : appState === "acting" ? 8 : appState === "thinking" ? 6 : 2.8);
+    const baseR = 48 + (appState === "listening" ? micLevel * 10 : Math.sin(phase * 1.4) * (appState === "idle" ? 2.2 : 5));
+
+    const glow = ctx.createRadialGradient(cx, cy, baseR * 0.3, cx, cy, baseR + 34);
+    if (appState === "paused") {
+      glow.addColorStop(0, "rgba(255, 184, 77, 0.55)");
+      glow.addColorStop(1, "rgba(255, 184, 77, 0)");
+    } else if (appState === "acting") {
+      glow.addColorStop(0, "rgba(56, 229, 141, 0.55)");
+      glow.addColorStop(1, "rgba(62, 230, 255, 0)");
+    } else {
+      glow.addColorStop(0, "rgba(62, 230, 255, 0.52)");
+      glow.addColorStop(0.6, "rgba(155, 107, 255, 0.25)");
+      glow.addColorStop(1, "rgba(255, 92, 168, 0)");
+    }
+    ctx.fillStyle = glow;
+    ctx.beginPath();
+    ctx.arc(cx, cy, baseR + 34, 0, Math.PI * 2);
+    ctx.fill();
+
+    const colors = appState === "paused"
+      ? ["rgba(255, 184, 77, 0.78)", "rgba(255, 120, 77, 0.65)", "rgba(255, 220, 140, 0.7)"]
+      : ["rgba(62, 230, 255, 0.78)", "rgba(155, 107, 255, 0.72)", "rgba(255, 92, 168, 0.72)"];
+
+    ctx.globalCompositeOperation = "screen";
+    colors.forEach((col, layer) => {
+      ctx.beginPath();
+      const pts = 64;
+      for (let i = 0; i <= pts; i++) {
+        const a = (i / pts) * Math.PI * 2;
+        const wave = Math.sin(a * (3 + layer) + phase * (1.5 + layer * 0.4)) * amp
+                   + Math.cos(a * (2 + layer) - phase * 1.1) * (amp * 0.5);
+        const r = baseR + wave;
+        const x = cx + Math.cos(a) * r;
+        const y = cy + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = col;
+      ctx.fill();
+    });
+
+    ctx.globalCompositeOperation = "lighter";
+    const core = ctx.createRadialGradient(cx - 8, cy - 10, 4, cx, cy, baseR * 0.78);
+    core.addColorStop(0, "rgba(255,255,255,0.88)");
+    core.addColorStop(0.5, "rgba(140,235,255,0.35)");
+    core.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = core;
+    ctx.beginPath();
+    ctx.arc(cx, cy, baseR * 0.78, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.globalCompositeOperation = "source-over";
+
+    requestAnimationFrame(drawOrb);
+  }
+  drawOrb();
+</script>
+</body>
+</html>

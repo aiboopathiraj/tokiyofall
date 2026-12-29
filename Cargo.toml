@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tokiyofall-core",
+    "crates/tokiyofall-platform",
+    "crates/tokiyofall-vision",
+    "crates/tokiyofall-mcp",
+    "crates/tokiyofall-providers",
+    "crates/tokiyofall-overlay",
+    "crates/tokiyofall-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
+core-foundation = "0.10"
+core-graphics = "0.24"
+dirs = "6.0"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+objc2 = "0.6"
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.27"
+tokio = { version = "1.55", features = ["full"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
+uuid = { version = "1.30", features = ["v4"] }
+
+tokiyofall-core = { path = "crates/tokiyofall-core" }
+tokiyofall-platform = { path = "crates/tokiyofall-platform" }
+tokiyofall-vision = { path = "crates/tokiyofall-vision" }
+tokiyofall-mcp = { path = "crates/tokiyofall-mcp" }
+tokiyofall-providers = { path = "crates/tokiyofall-providers" }
+tokiyofall-overlay = { path = "crates/tokiyofall-overlay" }
